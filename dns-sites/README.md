@@ -2,8 +2,22 @@
 
 A patch for `@arcade/arcade-v1`. Take it, change it, or use it as a sketch.
 
-> **Not compiled or tested yet.** It applies cleanly to `f4b40ecc` (2026-12-24) and comes with tests. Please run them
-> before merging.
+**Compiled and tested on Windows, 2026-12-25,** on top of `f4b40ecc`:
+
+| | Passed | Failed |
+| --- | --- | --- |
+| `arcade-ledger`, every test | 206 | 1 |
+| `arcaded`, the tests for names, sites and deploys | 68 | 1 |
+
+All the new tests pass. The two that failed don't touch this patch:
+
+- `ord_sweep::a_sweep_of_many_inscriptions_connects_in_time` allows 60 seconds. On our busy PC, with an
+  unoptimized build, it took 70 seconds once and 161 seconds another time, from the same build. It calls none of the
+  changed code, but we haven't timed it without the patch, so please run it on your side.
+- `http::tests::a_site_serves_its_own_folder_only` makes files called `a\b` and `C:x.key`, and Windows doesn't allow those
+  names. It should pass on Linux and macOS.
+
+The other `arcaded` tests were not run.
 
 ARCADE already reads Dogecoin names as `{"p":"dns"}`, so we agree on who owns a name. The site for a name is the one part
 that differs: ARCADE saves it as `{"p":"deploy"}`, and other dns readers look for it in the name's own records:
@@ -43,5 +57,6 @@ The new rules are in one file, `crates/arcade-ledger/src/dnssites.rs`. A real na
 - JSON with a trailing comma isn't read, because the ord index doesn't tag it.
 - The Inscribe tab still writes `{"p":"deploy"}`. Writing `{"p":"dns","op":"config"}` with the same `map` would make those
   sites open in every dns reader too.
+- Folders (`"/*"`) and a site's own `/404` came with dns v1.7, after this patch. Such a site opens the pages its own map lists.
 
 The dns spec: <https://github.com/jonheaven/dns> (§5.8 who may write records, §7.1 site maps, §7.3 what a name opens).
