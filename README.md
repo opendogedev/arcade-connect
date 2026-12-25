@@ -11,6 +11,7 @@ It speaks ARCADE's own site-signing protocol (arcade-v1 `crates/arcaded/src/site
 | [`arcade-connect.ts`](arcade-connect.ts) | The page side. One file, no dependencies (WebCrypto X25519, AES-256-GCM, SHA-256). Pairing code + 6-digit number, sealed requests, answers matched by id. |
 | [`id_box.rs`](id_box.rs) | A relay: the two mailboxes (`box_put`, `box_take`) as a standalone axum module, same limits as an ARCADE node. |
 | [`DMP-IN-ARCADE.md`](DMP-IN-ARCADE.md) | How ARCADE can show (and buy) ÐMP listings for Dogecoin inscriptions. |
+| [`dns-sites/`](dns-sites/) | A patch so ARCADE opens sites saved in a name's own dns records, next to its deploys. |
 
 ## Get it
 

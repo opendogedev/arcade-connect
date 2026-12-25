@@ -1,0 +1,779 @@
+From 2c16d0a6272710e0d866494b8ad8ca58255ddf7f Mon Sep 17 00:00:00 2001
+From: jonheaven <194039+jonheaven@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:47:12 -0700
+Subject: [PATCH] Sites: a site kept in a name's own dns records opens here too
+
+Names here are already {"p":"dns"} claims. The same protocol has records for them, and a site saved in one
+({"p":"dns","op":"config","name","map"} or "site") opens in other dns readers but not in an arcade. Now it does.
+
+- Of records, deploys and dns records that count, the newest is the site. Sites made before this keep opening.
+- A dns record counts when the key of the name's holder signed it and it went to the holder. Deploys, deploy keys and
+  launches keep their own rules.
+- Plain name claims are never listed as sites: Dogecoin has over a million, and only the newest 400 records are read.
+- The kept list of site records is made again once (sites3), so dns records already on chain are found.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/arcade-ledger/src/dnssites.rs      | 246 ++++++++++++++++++++++
+ crates/arcade-ledger/src/lib.rs           |   1 +
+ crates/arcade-ledger/src/names.rs         |   5 +
+ crates/arcade-ledger/src/ordlaunch.rs     |  49 +++++
+ crates/arcade-ledger/src/sites.rs         |  90 +++++++-
+ crates/arcade-ledger/tests/ord_ixfiles.rs |   2 +-
+ crates/arcade-ledger/tests/sites_chain.rs |  90 +++++++-
+ crates/arcaded/src/namesites.rs           |  41 +++-
+ docs/ARCADENAMES.md                       |  14 ++
+ 9 files changed, 523 insertions(+), 15 deletions(-)
+ create mode 100644 crates/arcade-ledger/src/dnssites.rs
+
+diff --git a/crates/arcade-ledger/src/dnssites.rs b/crates/arcade-ledger/src/dnssites.rs
+new file mode 100644
+index 00000000..796e9217
+--- /dev/null
++++ b/crates/arcade-ledger/src/dnssites.rs
+@@ -0,0 +1,246 @@
++//! Sites kept in a name's own dns records (https://github.com/jonheaven/dns, spec §7.1).
++//!
++//! A name is a p:dns inscription (names.rs). The same protocol has records for it, so its holder can say where its site
++//! is without a second protocol:
++//!
++//!   {"p":"dns","op":"config","name":"frog.doge","map":{"/":"<id>","/about":"<id>"}}    this inscription is the site
++//!   {"p":"dns","op":"config","name":"frog.doge","site":"<id>"}                          the site is that inscription: a
++//!                                                                                       page, a map, or a deploy v2
++//!   {"p":"dns","op":"config","name":"frog.doge","site":""}                              no site here
++//!
++//! A JSON claim ({"p":"dns","op":"reg",…}) may carry the same records; they count when it is the name's winning claim.
++//!
++//! **Who may write one** (spec §5.8): the key of the address that holds the name signed the reveal, and the inscription
++//! went to that address (ordlaunch::wrote). Anybody can inscribe to the holder, so where it lands is not enough.
++//!
++//! One is a site like any other: of the records, deploys and dns records that count, the newest is the name's site
++//! (sites::site). A dns record that clears `site` ends the older dns records and leaves the others as they are. Like a
++//! deploy, one its maker wrote counts again when the name comes back to them.
++//!
++//! Not read here: `url` and `cname` (spec §7.3), and any dns record of a .mesh name, whose site is MeshText only.
++
++use crate::{ord, ordlaunch, sites};
++use arcade_chain::params::ChainParams;
++use arcade_chaindb::ChainDb;
++use serde_json::{json, Map, Value};
++use sha2::{Digest, Sha256};
++
++pub const PROTO: &str = "dns";
++/// Files one map may name.
++pub const FILES_MAX: usize = 2_000;
++/// The most bytes of an inscription a `site` names that are read as a map or a deploy (arcaded's DEPLOY_MOST).
++const MAP_MOST: u64 = 1 << 20;
++/// `site` and the names older tools gave it.
++const SITE_KEYS: [&str; 4] = ["site", "relay", "insc", "html"];
++
++/// What a dns body says about its name's site.
++#[derive(Debug, Clone, PartialEq)]
++pub enum Says {
++    /// The body has a map of its own: the site is this inscription.
++    Here,
++    /// The site is this inscription.
++    At(String),
++    /// `"site":""`: the name has no dns site.
++    Nothing,
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub struct Record {
++    pub name: String,
++    /// A claim that carries records, not a config.
++    pub claim: bool,
++    pub says: Says,
++}
++
++/// A dns body's fields: its own, then those of its `config` object.
++fn fields(v: &Value) -> Option<Map<String, Value>> {
++    let top = v.as_object()?;
++    let mut out = top.get("config").and_then(Value::as_object).cloned().unwrap_or_default();
++    out.extend(top.iter().map(|(k, x)| (k.clone(), x.clone())));
++    Some(out)
++}
++
++fn path_ok(path: &str) -> bool {
++    path.starts_with('/')
++        && path.len() <= 256
++        && !path.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
++        && !sites::has_dot_segment(path)
++}
++
++/// `map` when it is a site map: 1 to FILES_MAX paths, each with an inscription id. One bad entry voids it, so every
++/// reader agrees on what is a site.
++fn files(f: &Map<String, Value>) -> Option<Map<String, Value>> {
++    let map = f.get("map")?.as_object()?;
++    if map.is_empty() || map.len() > FILES_MAX {
++        return None;
++    }
++    let mut out = Map::new();
++    for (path, id) in map {
++        let id = id.as_str()?.trim().to_ascii_lowercase();
++        if !path_ok(path) || !sites::is_inscription_id(&id) {
++            return None;
++        }
++        out.insert(path.clone(), json!(id));
++    }
++    Some(out)
++}
++
++/// What a dns inscription says about its name's site, or None when it says nothing about one.
++pub fn parse(body: &[u8]) -> Option<Record> {
++    if body.len() > sites::RECORD_MAX {
++        return None;
++    }
++    let v: Value = serde_json::from_slice(body).ok()?;
++    if v["p"] != PROTO {
++        return None;
++    }
++    let claim = match v["op"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
++        "reg" | "register" => true,
++        "config" | "update" | "upd" | "" => false,
++        _ => return None,
++    };
++    let name = sites::site_name(v["name"].as_str()?).filter(|n| !sites::is_mesh(n))?;
++    let f = fields(&v)?;
++    let said = SITE_KEYS.iter().find_map(|k| f.get(*k)?.as_str()).map(|s| s.trim().to_ascii_lowercase());
++    let says = match said {
++        Some(s) if s.is_empty() => Says::Nothing,
++        Some(s) if sites::is_inscription_id(&s) => Says::At(s),
++        _ if files(&f).is_some() => Says::Here,
++        _ => return None,
++    };
++    Some(Record { name, claim, says })
++}
++
++/// The site map in a JSON body, whatever its "p": {p: "dns", entry, map}, for [`lookup`].
++pub fn map_of(v: &Value) -> Option<Value> {
++    let f = if v["p"] == PROTO { fields(v)? } else { v.as_object()?.clone() };
++    let map = files(&f)?;
++    Some(json!({"p": PROTO, "entry": f.get("entry").and_then(Value::as_str), "map": map}))
++}
++
++/// The file `path` means in a map from [`map_of`]: (the entry it was found under, its inscription).
++pub fn lookup(d: &Value, path: &str) -> Option<(String, String)> {
++    let map = d["map"].as_object()?;
++    let bare = path.trim_end_matches('/');
++    let tries = if bare.is_empty() {
++        let entry = d["entry"].as_str().filter(|e| !e.is_empty()).map(|e| if e.starts_with('/') { e.to_string() } else { format!("/{e}") });
++        [Some("/".to_string()), entry, Some("/index.html".to_string()), None]
++    } else {
++        [Some(path.to_string()), Some(bare.to_string()), Some(format!("{bare}.html")), Some(format!("{bare}/index.html"))]
++    };
++    tries.into_iter().flatten().find_map(|t| map.get(&t)?.as_str().map(|id| (t.clone(), id.to_string())))
++}
++
++// ---------------- reading the chain ----------------
++
++/// A dns record of a name that counts.
++#[derive(Debug, Clone, PartialEq)]
++pub enum Found {
++    /// As sites::record gives a record: one page, the inscription `site` names.
++    Page(Value),
++    /// As sites::deploy gives a deploy, `id` being the map (or deploy v2) and `record` the dns inscription.
++    Deploy(Value),
++    Cleared,
++}
++
++/// Whether inscription `id` holds a map or a deploy v2. One not readable here is taken as a page.
++fn is_map(db: &ChainDb, p: &ChainParams, id: &str) -> bool {
++    let Some(meta) = ord::inscription(db, p, id) else { return false };
++    let ct = meta["ct"].as_str().unwrap_or("").to_ascii_lowercase();
++    if meta["size"].as_u64().is_none_or(|n| n > MAP_MOST) || !(ct.contains("json") || ct.starts_with("text/plain")) {
++        return false;
++    }
++    let Ok((_, body)) = ord::content(db, p, id) else { return false };
++    serde_json::from_slice::<Value>(&body).is_ok_and(|v| (v["p"] == sites::DEPLOY && v["v"] == 2) || map_of(&v).is_some())
++}
++
++/// Inscription `id` as a dns record of `name`, when it counts: `who` holds the name, `claim` is its winning claim. Err
++/// when its transactions aren't kept here, so it can't be told whether it counts.
++pub fn read(db: &ChainDb, p: &ChainParams, id: &str, name: &str, who: &str, claim: &str) -> Result<Option<Found>, String> {
++    let Some(meta) = ord::inscription(db, p, id).filter(|m| m["proto"] == PROTO) else { return Ok(None) };
++    let Ok((_, body)) = ord::content(db, p, id) else { return Ok(None) };
++    let Some(rec) = parse(&body).filter(|r| r.name == name && (!r.claim || id == claim)) else { return Ok(None) };
++    if !ordlaunch::wrote(db, p, id, who).map_err(|e| format!("dns record {id} of {name}: {e}"))? {
++        return Ok(None);
++    }
++    let site = match rec.says {
++        Says::Nothing => return Ok(Some(Found::Cleared)),
++        Says::Here => id.to_string(),
++        Says::At(s) if is_map(db, p, &s) => s,
++        Says::At(s) => {
++            return Ok(Some(Found::Page(json!({"id": id, "number": meta["n"], "height": meta["h"], "name": name, "pages": {"/": {"id": s}},
++                "chains": [], "collections": [], "launch": null, "size": body.len(), "sha256": hex::encode(Sha256::digest(&body))}))));
++        }
++    };
++    Ok(Some(Found::Deploy(json!({"id": site, "kind": "deploy", "number": meta["n"], "height": meta["h"], "by": who, "record": id}))))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn id(b: &str) -> String {
++        format!("{}i0", b.repeat(32))
++    }
++
++    #[test]
++    fn what_a_body_says() {
++        let says = |body: &str| parse(body.as_bytes()).map(|r| r.says);
++        let (a, b) = (id("aa"), id("bb"));
++        assert_eq!(
++            parse(format!(r#"{{"p":"dns","op":"config","name":"Frog.doge","map":{{"/":"{a}"}}}}"#).as_bytes()),
++            Some(Record { name: "frog.doge".into(), claim: false, says: Says::Here })
++        );
++        // `site` and its old names; it wins over a map in the same body; "" clears; no op is a config.
++        assert_eq!(says(&format!(r#"{{"p":"dns","op":"config","name":"frog.doge","site":"{b}","map":{{"/":"{a}"}}}}"#)), Some(Says::At(b.clone())));
++        assert_eq!(says(&format!(r#"{{"p":"dns","op":"upd","name":"frog.doge","relay":" {} "}}"#, b.to_uppercase())), Some(Says::At(b.clone())));
++        assert_eq!(says(&format!(r#"{{"p":"dns","name":"frog.doge","site":"{b}"}}"#)), Some(Says::At(b.clone())));
++        assert_eq!(says(&format!(r#"{{"p":"dns","op":"config","name":"frog.doge","site":"","map":{{"/":"{a}"}}}}"#)), Some(Says::Nothing));
++        // Fields in a `config` object count; one at the top wins.
++        assert_eq!(says(&format!(r#"{{"p":"dns","op":"config","name":"frog.doge","config":{{"site":"{a}"}}}}"#)), Some(Says::At(a.clone())));
++        assert_eq!(says(&format!(r#"{{"p":"dns","op":"config","name":"frog.doge","site":"{b}","config":{{"site":"{a}"}}}}"#)), Some(Says::At(b)));
++        // A claim that carries a site is one too.
++        assert!(parse(format!(r#"{{"p":"dns","op":"reg","name":"frog.doge","site":"{a}"}}"#).as_bytes()).is_some_and(|r| r.claim));
++        // Nothing about a site: a claim, other records, another op, another protocol, a .mesh name, a bad id.
++        for none in [
++            r#"{"p":"dns","op":"reg","name":"frog.doge"}"#.to_string(),
++            r#"{"p":"dns","op":"config","name":"frog.doge","content":"hi"}"#.to_string(),
++            format!(r#"{{"p":"dns","op":"primary","name":"frog.doge","site":"{a}"}}"#),
++            format!(r#"{{"p":"deploy","v":2,"name":"frog.doge","map":{{"/":"{a}"}}}}"#),
++            format!(r#"{{"p":"dns","op":"config","name":"frog.mesh","site":"{a}"}}"#),
++            r#"{"p":"dns","op":"config","name":"frog.doge","site":"frog"}"#.to_string(),
++            "frog.doge".to_string(),
++        ] {
++            assert_eq!(says(&none), None, "{none}");
++        }
++    }
++
++    /// One bad entry voids a map.
++    #[test]
++    fn a_map_is_whole_or_nothing() {
++        let a = id("aa");
++        assert!(map_of(&json!({"p": "x", "map": {"/": a, "/a-b.css": a}})).is_some(), "any p");
++        for bad in [json!({}), json!({"/": "nope"}), json!({"/": a, "about": a}), json!({"/": a, "/a/../b": a}), json!({"/": a, "/a?b": a}), json!({"/": a, "/a b": a}), json!({"/": 1})] {
++            assert!(map_of(&json!({"p": "dns", "map": bad})).is_none(), "{bad}");
++        }
++    }
++
++    /// The spec's own lookups (vectors/conformance.json, site_lookups).
++    #[test]
++    fn paths_in_a_map() {
++        let (a, b) = (id("aa"), id("bb"));
++        let site = |entry: Value, map: Value| map_of(&json!({"p": "dns", "entry": entry, "map": map})).unwrap();
++        let get = |d: &Value, path: &str| lookup(d, path).map(|(_, id)| id);
++        let root = site(Value::Null, json!({"/": a, "/index.html": b}));
++        assert_eq!(get(&root, "/"), Some(a.clone()));
++        assert_eq!(get(&root, "/index.html"), Some(b.clone()));
++        let blog = json!({"/index.html": a, "/about.html": b, "/blog/index.html": a, "/art": b});
++        let d = site(Value::Null, blog.clone());
++        for (path, want) in [("/", &a), ("/about", &b), ("/about/", &b), ("/about.html", &b), ("/blog", &a), ("/blog/", &a), ("/art", &b)] {
++            assert_eq!(get(&d, path).as_ref(), Some(want), "{path}");
++        }
++        assert_eq!(get(&d, "/nope"), None);
++        assert_eq!(lookup(&d, "/about"), Some(("/about.html".into(), b.clone())));
++        assert_eq!(get(&site(json!("about.html"), blog), "/"), Some(b));
++    }
++}
+diff --git a/crates/arcade-ledger/src/lib.rs b/crates/arcade-ledger/src/lib.rs
+index 7e21b81f..eccf9050 100644
+--- a/crates/arcade-ledger/src/lib.rs
++++ b/crates/arcade-ledger/src/lib.rs
+@@ -11,6 +11,7 @@ pub mod cards;
+ pub mod content;
+ pub mod digidollar;
+ pub mod hdplay;
++pub mod dnssites;
+ pub mod dproto;
+ pub mod dunes;
+ pub mod engine;
+diff --git a/crates/arcade-ledger/src/names.rs b/crates/arcade-ledger/src/names.rs
+index 3a327eb8..9c9604a5 100644
+--- a/crates/arcade-ledger/src/names.rs
++++ b/crates/arcade-ledger/src/names.rs
+@@ -187,6 +187,11 @@ impl OrdHook for NamesHook {
+     }
+ }
+ 
++/// Whether inscription `iid` is a name claim (winning or not).
++pub fn is_claim(db: &ChainDb, c: u16, iid: &[u8]) -> bool {
++    db.store(c).read(|r| r.get(CLAIM, &KeyBuf::new().u16(c).bytes(iid).done())).is_ok_and(|v| v.is_some())
++}
++
+ /// Winners of a name under each reading: [(rule, number, iid)].
+ pub fn lookup(db: &ChainDb, c: u16, name: &str) -> Vec<(String, u64, String)> {
+     let q = py_strip(name).to_lowercase();
+diff --git a/crates/arcade-ledger/src/ordlaunch.rs b/crates/arcade-ledger/src/ordlaunch.rs
+index c3260774..82c8d955 100644
+--- a/crates/arcade-ledger/src/ordlaunch.rs
++++ b/crates/arcade-ledger/src/ordlaunch.rs
+@@ -266,6 +266,55 @@ pub fn maker_of(db: &ChainDb, p: &ChainParams, id: &str) -> Result<Option<String
+     }
+ }
+ 
++/// Blocks a dns record's commit may be older than its reveal (dns spec §5.8).
++const DNS_COMMIT_AGE: u32 = 30;
++
++/// Whether the key of address `who` wrote dns inscription `id` (dns spec §5.8): the whole inscription is one reveal, it
++/// went to `who`, and its input 0 spends an inscription lock of `who`'s key at most DNS_COMMIT_AGE blocks old.
++///
++/// The lock is any Doginal one that begins `<key> OP_CHECKSIGVERIFY`. [`reveal_key`] takes only the one whose other steps
++/// are drops; dns wallets use the one that checks each push instead (dns committed-envelope.md), so nobody can swap a
++/// record's bytes on its way to a block. The key's signature is checked first in both. Launches and deploys keep
++/// [`reveal_key`]'s rule. Err when a transaction isn't kept here.
++pub fn wrote(db: &ChainDb, p: &ChainParams, id: &str, who: &str) -> Result<bool, String> {
++    let get = |txid: &Hash256| -> Result<(Tx, u32), String> {
++        let (raw, h) = db.tx_raw(p, txid).map_err(|e| e.to_string())?.ok_or_else(|| format!("this arcade doesn't keep transaction {}", txid.to_hex()))?;
++        Ok((Tx::parse_with(&raw, &p.format).map_err(|e| format!("transaction {} doesn't parse: {e}", txid.to_hex()))?, h))
++    };
++    let Some(row) = ord_row(db, p, id) else { return Ok(false) };
++    if row["txs"].as_array().is_none_or(|t| t.len() != 1) {
++        return Ok(false);
++    }
++    let Some(txid) = txid_at(&row, true) else { return Ok(false) };
++    let (reveal, revealed) = get(&txid)?;
++    if reveal.outputs.first().and_then(|o| address::address_of(&o.script_pubkey, p)).as_deref() != Some(who) {
++        return Ok(false);
++    }
++    let Some(spends) = reveal.inputs.first().map(|i| i.prevout) else { return Ok(false) };
++    let (commit, committed) = get(&spends.txid)?;
++    if revealed.saturating_sub(committed) > DNS_COMMIT_AGE {
++        return Ok(false);
++    }
++    let Some(spent) = commit.outputs.get(spends.vout as usize) else { return Ok(false) };
++    let key = if ord::dialect(p) == ord::Dialect::Ord { reveal_key(p, &reveal, &spent.script_pubkey) } else { lock_key(p, &reveal, &spent.script_pubkey) };
++    Ok(key.is_some_and(|k| crate::sites::made_by(p, &k, who)))
++}
++
++/// The Legacy address of the key that begins the Doginal lock `tx`'s input 0 opens, when `spent` is really that lock.
++fn lock_key(p: &ChainParams, tx: &Tx, spent: &[u8]) -> Option<String> {
++    let pushes = ord::push_datas(&tx.inputs.first()?.script_sig, ord::Dialect::Pepecoin)?;
++    let r = pushes.last()?;
++    let n = match *r.first()? {
++        n @ (33 | 65) => n as usize,
++        _ => return None,
++    };
++    let key = r.get(1..n + 1)?;
++    if r.get(n + 1) != Some(&0xad) || spent != address::p2sh_script(&address::hash160(r)).as_slice() {
++        return None;
++    }
++    Some(address::base58check(p.p2pkh_version, &address::hash160(key)))
++}
++
+ fn place(row: &Value) -> Option<(u32, u64)> {
+     Some((row["h"].as_u64()? as u32, row["p"].as_u64()?))
+ }
+diff --git a/crates/arcade-ledger/src/sites.rs b/crates/arcade-ledger/src/sites.rs
+index 8dced142..892ce1da 100644
+--- a/crates/arcade-ledger/src/sites.rs
++++ b/crates/arcade-ledger/src/sites.rs
+@@ -27,9 +27,12 @@
+ //! come back when the name does, as on ARCADE). Of the records and deploys that count, the newest is the site. Blocks
+ //! and mounted deploys are read by id, whoever holds them. (Records, `{"p":"mesh"}`, still count by where they are held,
+ //! the existing arcades' rule: one can be gifted to a holder.)
++//!
++//! **dns records** (dnssites.rs): a site kept in the name's own protocol, `{"p":"dns","op":"config","name","map"|"site"}`,
++//! made by the name's holder. The newest of all three is the site.
+ 
+ use crate::names::{self, py_space, py_strip};
+-use crate::{address, ord, ordlaunch};
++use crate::{address, dnssites, ord, ordlaunch};
+ use arcade_chain::params::ChainParams;
+ use arcade_chaindb::ChainDb;
+ use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+@@ -509,12 +512,20 @@ pub fn pictures_of(text: &str) -> Vec<String> {
+ 
+ // ---------------- reading the chain ----------------
+ 
+-/// (number, id) of the inscriptions numbered lo..hi whose JSON "p" is "mesh", "deploy" or "deploy-key", oldest first.
+-pub fn records(db: &ChainDb, c: u16, lo: u64, hi: u64) -> Vec<(u64, String)> {
++/// A dns claim this small has no room for an inscription id, so its body isn't read ([`records`]): Dogecoin holds over a
++/// million claims.
++const BARE_CLAIM: u64 = 100;
++
++/// (number, id) of the inscriptions numbered lo..hi whose JSON "p" is "mesh", "deploy" or "deploy-key", or "dns" when its
++/// body says something about a site (never a plain name claim), oldest first.
++pub fn records(db: &ChainDb, p: &ChainParams, lo: u64, hi: u64) -> Vec<(u64, String)> {
+     if hi <= lo {
+         return Vec::new();
+     }
++    let c = p.chain_no;
+     let mut out = Vec::new();
++    // (number, id, size) of the dns ones: their bodies are read after the rows are.
++    let mut dns = Vec::new();
+     db.ord_read(c, |r| {
+         for (n, iid) in r.nums_after((lo > 0).then(|| lo - 1), (hi - lo) as usize)? {
+             if n >= hi {
+@@ -525,12 +536,29 @@ pub fn records(db: &ChainDb, c: u16, lo: u64, hi: u64) -> Vec<(u64, String)> {
+                 if (v.windows(6).any(|w| w == b"\"mesh\"") || v.windows(7).any(|w| w == b"\"deploy"))
+                     && serde_json::from_slice::<Value>(&v).is_ok_and(|v| v["proto"] == PROTO || v["proto"] == DEPLOY || v["proto"] == DEPLOY_KEY) {
+                     out.push((n, ord::iid_str(&iid)));
++                } else if v.windows(5).any(|w| w == b"\"dns\"") {
++                    if let Some(row) = serde_json::from_slice::<Value>(&v).ok().filter(|v| v["proto"] == dnssites::PROTO) {
++                        dns.push((n, iid, row["size"].as_u64().unwrap_or(0)));
++                    }
+                 }
+             }
+         }
+         Ok(())
+     })
+     .ok();
++    let told = out.len();
++    for (n, iid, size) in dns {
++        if size < BARE_CLAIM && names::is_claim(db, c, &iid) {
++            continue;
++        }
++        let id = ord::iid_str(&iid);
++        if ord::content(db, p, &id).is_ok_and(|(_, body)| dnssites::parse(&body).is_some()) {
++            out.push((n, id));
++        }
++    }
++    if out.len() > told {
++        out.sort_unstable_by_key(|r| r.0);
++    }
+     out
+ }
+ 
+@@ -671,7 +699,8 @@ pub fn deploy(db: &ChainDb, p: &ChainParams, id: &str, name: &str, who: &str, ke
+ /// A name's site: {name, claim, holder, page, site}. `page` is the newest record its holder holds (null
+ /// when there is none); `holder` is null when nobody holds the name. `site` is {kind: "deploy", id, …} when the
+ /// newest that counts is a deploy (then `page` is null). `error`: a deploy or key that may count can't be checked here
+-/// (its maker's transactions aren't kept), so nothing older is answered as the site. `newest`: the chain's records,
++/// (its maker's transactions aren't kept), so nothing older is answered as the site. A dns record (dnssites) is answered
++/// as either: its map as a deploy, a single inscription as a page. `newest`: the chain's records,
+ /// newest first (`records`, at most SCAN are read).
+ pub fn site(db: &ChainDb, p: &ChainParams, name: &str, newest: &[(u64, String)]) -> Value {
+     let made = site_name(name);
+@@ -682,7 +711,30 @@ pub fn site(db: &ChainDb, p: &ChainParams, name: &str, newest: &[(u64, String)])
+     out["holder"] = json!(who);
+     if let (Some(who), Some(claim)) = (who, claim) {
+         let mut keys: Option<Result<Vec<String>, String>> = None;
++        // The newest dns record that says anything about the site ends the older dns ones.
++        let mut cleared = false;
+         for (_, id) in newest.iter().take(SCAN) {
++            if !cleared {
++                match dnssites::read(db, p, id, &made, &who, &claim) {
++                    Ok(Some(dnssites::Found::Page(page))) => {
++                        out["page"] = page;
++                        break;
++                    }
++                    Ok(Some(dnssites::Found::Deploy(d))) => {
++                        out["site"] = d;
++                        break;
++                    }
++                    Ok(Some(dnssites::Found::Cleared)) => {
++                        cleared = true;
++                        continue;
++                    }
++                    Ok(None) => {}
++                    Err(e) => {
++                        out["error"] = json!(e);
++                        break;
++                    }
++                }
++            }
+             if let Some(page) = record(db, p, id, Some(&made), Some(&who)) {
+                 out["page"] = page;
+                 break;
+@@ -716,8 +768,38 @@ pub fn directory(db: &ChainDb, p: &ChainParams, newest: &[(u64, String)], mesh_o
+     let mut holders: std::collections::HashMap<String, Option<String>> = Default::default();
+     let mut claims: std::collections::HashMap<String, (Option<String>, Option<String>)> = Default::default();
+     let mut done: std::collections::HashSet<String> = Default::default();
++    let mut cleared: std::collections::HashSet<String> = Default::default();
+     let mut out = Vec::new();
+     for (_, id) in newest.iter().take(SCAN) {
++        // A dns record that counts: the name with it as the page.
++        if let Some(rec) = json_of(db, p, id, dnssites::PROTO, RECORD_MAX).and_then(|v| dnssites::parse(v.to_string().as_bytes())) {
++            let name = rec.name;
++            if mesh_only || done.contains(&name) || cleared.contains(&name) {
++                continue;
++            }
++            let (Some(claim), Some(who)) = claims.entry(name.clone()).or_insert_with(|| holder(db, p, &name)).clone() else { continue };
++            let (found, kind) = match dnssites::read(db, p, id, &name, &who, &claim) {
++                Ok(Some(dnssites::Found::Page(page))) => (page, Value::Null),
++                Ok(Some(dnssites::Found::Deploy(d))) => (d, json!("deploy")),
++                Ok(Some(dnssites::Found::Cleared)) => {
++                    cleared.insert(name);
++                    continue;
++                }
++                Ok(None) => continue,
++                // It can't be checked here: the name isn't listed (never with an older site).
++                Err(_) => {
++                    done.insert(name);
++                    continue;
++                }
++            };
++            let mut row = json!({"name": name, "page": found["id"], "number": found["number"], "height": found["height"], "title": name});
++            if !kind.is_null() {
++                row["kind"] = kind;
++            }
++            done.insert(name);
++            out.push(row);
++            continue;
++        }
+         // A deploy that counts: the name with its deploy as the page.
+         if let Some(d) = json_of(db, p, id, DEPLOY, DEPLOY_MAX) {
+             let Some(name) = site_name(d["name"].as_str().unwrap_or("")) else { continue };
+diff --git a/crates/arcade-ledger/tests/ord_ixfiles.rs b/crates/arcade-ledger/tests/ord_ixfiles.rs
+index 7ce57f2e..8c8327f0 100644
+--- a/crates/arcade-ledger/tests/ord_ixfiles.rs
++++ b/crates/arcade-ledger/tests/ord_ixfiles.rs
+@@ -178,7 +178,7 @@ pub fn answers(a: &Arcade, tip: u32) -> Vec<String> {
+     }
+     for (lo, hi) in [(0, 3), (0, count + 10), (5, 50), (100, 400), (count.saturating_sub(5), count + 5), (7, 7)] {
+         out.push(format!("types {lo}..{hi}: {:?}", ord::content_types(db, c, lo, hi)));
+-        out.push(format!("sites {lo}..{hi}: {:?}", sites::records(db, c, lo, hi)));
++        out.push(format!("sites {lo}..{hi}: {:?}", sites::records(db, p, lo, hi)));
+     }
+     for n in 0..=tip / 100 + 1 {
+         out.push(format!("chunk {n}: {:?}", ord::chunk(db, p, n)));
+diff --git a/crates/arcade-ledger/tests/sites_chain.rs b/crates/arcade-ledger/tests/sites_chain.rs
+index 6944f97c..3051b07a 100644
+--- a/crates/arcade-ledger/tests/sites_chain.rs
++++ b/crates/arcade-ledger/tests/sites_chain.rs
+@@ -115,11 +115,19 @@ impl Chain {
+     /// `maker` inscribes `body` to `to`'s address, as a Doginal is made: a commit paying the P2SH of `maker`'s lock,
+     /// then the reveal spending it by the envelope, the signature and the lock (its maker: ordlaunch::maker_of).
+     fn inscribe_to(&mut self, body: &str, maker: u8, to: u8) -> String {
+-        let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&redeem(maker)));
++        self.inscribe_locked(body, &redeem(maker), to, 0)
++    }
++    /// The same with any lock, and `wait` empty blocks between the commit and the reveal.
++    fn inscribe_locked(&mut self, body: &str, redeem: &[u8], to: u8, wait: u32) -> String {
++        let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(redeem));
+         let commit = tx_to(Some((self.coin, push(&[0x30; 71]))), 4500, &lock, 0);
+         self.mine(&commit);
++        for _ in 0..wait {
++            let coin = self.coin;
++            self.mine(&tx(Some((coin, push(&[0x30; 71]))), 4500, 200, 0));
++        }
+         let sig = [vec![0x30; 70], vec![0x01]].concat();
+-        let script = [push(b"ord"), vec![0x51], push(b"application/json"), vec![0], push(body.as_bytes()), push(&sig), push(&redeem(maker))].concat();
++        let script = [push(b"ord"), vec![0x51], push(b"application/json"), vec![0], push(body.as_bytes()), push(&sig), push(redeem)].concat();
+         let t = tx(Some((commit.txid, script)), 4000, to, 0);
+         self.mine(&t);
+         format!("{}i0", t.txid.to_hex())
+@@ -134,7 +142,7 @@ impl Chain {
+         arcade_ledger::address::address_of(&p2pkh(owner), self.p).unwrap()
+     }
+     fn newest(&self) -> Vec<(u64, String)> {
+-        let mut r = sites::records(&self.db, self.p.chain_no, 0, ord::count(&self.db, self.p.chain_no));
++        let mut r = sites::records(&self.db, self.p, 0, ord::count(&self.db, self.p.chain_no));
+         r.reverse();
+         r
+     }
+@@ -207,8 +215,8 @@ fn a_site_follows_its_name() {
+     // Part of the range only.
+     let all = c.newest();
+     let cut = all[2].0;
+-    assert_eq!(sites::records(&c.db, c.p.chain_no, cut, cut + 1), vec![all[2].clone()]);
+-    assert!(sites::records(&c.db, c.p.chain_no, cut + 1, cut + 1).is_empty());
++    assert_eq!(sites::records(&c.db, c.p, cut, cut + 1), vec![all[2].clone()]);
++    assert!(sites::records(&c.db, c.p, cut + 1, cut + 1).is_empty());
+ }
+ 
+ /// The rules against the existing arcades' own answers (tests/data/sites_vectors.json).
+@@ -371,6 +379,78 @@ fn a_gifted_deploy_or_key_never_counts() {
+     assert_eq!(site(&c)["site"]["id"], mine2.as_str(), "the old key's holder deploys: doesn't count");
+ }
+ 
++/// A site kept in the name's own dns records counts like a deploy: written by the holder's key, the newest of all wins.
++#[test]
++fn a_dns_record_is_a_site() {
++    let dir = tempfile::tempdir().unwrap();
++    let mut c = Chain::new(dir.path());
++    let (ann, bob, eve) = (7u8, 9u8, 13u8);
++    let page = |n: u8| format!("{}i0", format!("{n:02x}").repeat(32));
++    let map = |n: u8| format!(r#"{{"p":"dns","op":"config","name":"frog.dgb","map":{{"/":"{}"}}}}"#, page(n));
++    let points = |id: &str| format!(r#"{{"p":"dns","op":"config","name":"frog.dgb","site":"{id}"}}"#);
++    let site = |c: &Chain| sites::site(&c.db, c.p, "frog.dgb", &c.newest());
++    let listed = |c: &Chain| sites::directory(&c.db, c.p, &c.newest(), false).into_iter().find(|n| n["name"] == "frog.dgb");
++
++    let claim = c.inscribe(r#"{"p":"dns","op":"reg","name":"frog.dgb"}"#, ann);
++    c.inscribe(r#"{"p":"dns","op":"config","name":"frog.dgb","content":"hello"}"#, ann);
++    assert!(c.newest().is_empty(), "claims and other records aren't listed");
++    let deploy = c.inscribe(&format!(r#"{{"p":"deploy","v":2,"name":"frog.dgb","map":{{"/index.html":"{}"}}}}"#, page(1)), ann);
++    assert_eq!(site(&c)["site"]["id"], deploy.as_str());
++
++    // ann's own config is newer than her deploy.
++    let mine = c.inscribe(&map(2), ann);
++    let s = site(&c);
++    assert_eq!((s["site"]["kind"].as_str(), s["site"]["id"].as_str(), s["site"]["record"].as_str()), (Some("deploy"), Some(mine.as_str()), Some(mine.as_str())), "{s}");
++    assert_eq!(listed(&c).unwrap()["page"], mine.as_str());
++    // eve's config, and the one she inscribes to ann, change nothing.
++    c.inscribe(&map(3), eve);
++    let gift = c.inscribe_to(&map(4), eve, ann);
++    assert_eq!(c.owner(&gift), c.addr(ann));
++    assert_eq!(site(&c)["site"]["id"], mine.as_str());
++    // Nor does ann's when its commit is more than 30 blocks old.
++    c.inscribe_locked(&map(5), &redeem(ann), ann, 31);
++    assert_eq!(site(&c)["site"]["id"], mine.as_str());
++    // A lock that checks each push instead of dropping it is ann's key too.
++    let checks = [vec![33], key(ann), vec![0xad, 0xa9, 20], vec![1; 20], vec![0x88, 0x51]].concat();
++    let checked = c.inscribe_locked(&map(6), &checks, ann, 0);
++    assert_eq!(site(&c)["site"]["id"], checked.as_str(), "{}", site(&c));
++    // Moving the config away doesn't take the site with it.
++    c.send(&checked[..64], eve);
++    assert_eq!(site(&c)["site"]["id"], checked.as_str());
++
++    // `site` may name a deploy already on chain, or one inscription.
++    let to_deploy = c.inscribe(&points(&deploy), ann);
++    let s = site(&c);
++    assert_eq!((s["site"]["id"].as_str(), s["site"]["record"].as_str()), (Some(deploy.as_str()), Some(to_deploy.as_str())), "{s}");
++    let to_page = c.inscribe(&points(&page(7)), ann);
++    let s = site(&c);
++    assert!(s["site"].is_null(), "{s}");
++    assert_eq!((s["page"]["id"].as_str(), s["page"]["pages"]["/"]["id"].as_str()), (Some(to_page.as_str()), Some(page(7).as_str())));
++    // Cleared: no dns site, older ones included; ann's deploy is the site again.
++    c.inscribe(&points(""), ann);
++    let s = site(&c);
++    assert_eq!((s["site"]["id"].as_str(), s["site"]["record"].as_str()), (Some(deploy.as_str()), None), "{s}");
++    assert_eq!(listed(&c).unwrap()["page"], deploy.as_str());
++    // A newer deploy is the site over an older config, as before.
++    c.inscribe(&map(8), ann);
++    let newer = c.inscribe(&format!(r#"{{"p":"deploy","v":2,"name":"frog.dgb","map":{{"/index.html":"{}"}}}}"#, page(9)), ann);
++    assert_eq!(site(&c)["site"]["id"], newer.as_str());
++
++    // The name goes to bob: none of ann's count, his does.
++    c.send(&claim[..64], bob);
++    let s = site(&c);
++    assert!(s["site"].is_null() && s["page"].is_null(), "{s}");
++    let bobs = c.inscribe(&map(10), bob);
++    assert_eq!(site(&c)["site"]["id"], bobs.as_str());
++
++    // A claim that carries a site: the winning one's counts, a later one's doesn't.
++    let toad = |n: u8| format!(r#"{{"p":"dns","op":"reg","name":"toad.dgb","site":"{}"}}"#, page(n));
++    let first = c.inscribe(&toad(11), ann);
++    c.inscribe(&toad(12), ann);
++    let s = sites::site(&c.db, c.p, "toad.dgb", &c.newest());
++    assert_eq!((s["claim"].as_str(), s["page"]["id"].as_str()), (Some(first.as_str()), Some(first.as_str())), "{s}");
++}
++
+ /// The maker is the key that signs the reveal: on a scriptSig chain its Legacy address, matched against the holder's
+ /// P2PKH or P2WPKH address; on a Taproot chain an x-only key, matched against P2PKH, P2WPKH and key-path P2TR.
+ #[test]
+diff --git a/crates/arcaded/src/namesites.rs b/crates/arcaded/src/namesites.rs
+index 16f7b26f..4b317b17 100644
+--- a/crates/arcaded/src/namesites.rs
++++ b/crates/arcaded/src/namesites.rs
+@@ -56,8 +56,9 @@ pub fn init(node: &std::sync::Arc<Node>) {
+ }
+ 
+ fn file(node: &Node, p: &ChainParams) -> std::path::PathBuf {
+-    // "sites2": records, deploys and deploy keys (2026-12-07); the old list held records only and is listed again.
+-    node.home.join("cache").join(format!("sites2-{}.json", p.key))
++    // "sites3": records, deploys, deploy keys and dns records that name a site; an older list lacks the last and is
++    // listed again ("sites2" held the first three).
++    node.home.join("cache").join(format!("sites3-{}.json", p.key))
+ }
+ 
+ fn load(node: &Node, p: &ChainParams, settled: u64) -> Scan {
+@@ -124,7 +125,7 @@ pub fn ensure(node: &Node, p: &'static ChainParams) {
+             } else {
+                 break;
+             };
+-            let found = sites::records(&node.chain, p.chain_no, from, to);
++            let found = sites::records(&node.chain, p, from, to);
+             with_scan(node, p, settled, |s| {
+                 // Unless the list moved meanwhile (a reorg cut it back).
+                 if up && s.hi == from && to <= settled {
+@@ -157,7 +158,7 @@ fn newest(node: &Node, p: &'static ChainParams) -> (Vec<(u64, String)>, bool) {
+         (s.lo, s.hi, s.recs[from..].to_vec())
+     });
+     let live_from = hi.max(total.saturating_sub(TAIL + LIVE_MAX));
+-    recs.extend(sites::records(&node.chain, p.chain_no, live_from, total));
++    recs.extend(sites::records(&node.chain, p, live_from, total));
+     recs.reverse();
+     recs.truncate(sites::SCAN);
+     (recs, lo > 0 || live_from > hi)
+@@ -296,6 +297,20 @@ fn deploy_json_at(node: &Node, p: &ChainParams, id: &str, mesh: bool) -> Option<
+     (v["p"] == "deploy" && v["v"] == 2).then_some(v)
+ }
+ 
++/// A name's site by its id: a deploy v2, else a dns site map (dnssites::map_of).
++fn site_json_at(node: &Node, p: &ChainParams, id: &str, mesh: bool) -> Option<Value> {
++    let (_, bytes) = block_at(node, p, id, mesh)?;
++    if bytes.len() > DEPLOY_MOST {
++        eprintln!("site {id}: {} bytes, more than the {DEPLOY_MOST} a deploy may be: not served", bytes.len());
++        return None;
++    }
++    let v: Value = serde_json::from_slice(&bytes).ok()?;
++    if v["p"] == "deploy" && v["v"] == 2 {
++        return Some(v);
++    }
++    arcade_ledger::dnssites::map_of(&v)
++}
++
+ /// An ord id as the ord index takes it ("<txid>i0").
+ fn ord_id(id: &str) -> String {
+     let id = id.trim().to_ascii_lowercase();
+@@ -363,6 +378,10 @@ fn under_mount<'a>(want: &'a str, prefix: &str) -> Option<&'a str> {
+ /// The block `path` means in deploy `d` (and its mounts; `fetch`: a mounted deploy by its id). `seen`: every deploy
+ /// read for this request so far (see MOUNT_MOST).
+ fn deploy_lookup(fetch: &dyn Fn(&str) -> Option<Value>, d: &Value, path: &str, seen: &mut Vec<String>) -> Option<Found> {
++    // A dns site map has its own order for "/" and no mounts.
++    if d["p"] == arcade_ledger::dnssites::PROTO {
++        return arcade_ledger::dnssites::lookup(d, path).map(|(entry, id)| Found { id, entry, sha256: None });
++    }
+     let map = d["map"].as_object();
+     let want = if path.is_empty() || path == "/" { d["entry"].as_str().unwrap_or("/index.html").to_string() } else { path.to_string() };
+     let tries = if want.ends_with('/') { vec![format!("{want}index.html")] } else { vec![want.clone(), format!("{want}.html"), format!("{want}/index.html")] };
+@@ -566,7 +585,7 @@ fn lib_reply(node: &Node, chain: &str, address: &str) -> Reply {
+ fn serve_deploy(node: &Node, p: &'static ChainParams, site_id: &str, label: &str, path: &str, mesh: bool) -> Option<Reply> {
+     let name = label.to_string();
+     let path = path.to_string();
+-    let Some(d) = deploy_json_at(node, p, site_id, mesh) else {
++    let Some(d) = site_json_at(node, p, site_id, mesh) else {
+         return Some(reply_html(503, format!("<!doctype html><meta charset=utf-8><p>{}'s deploy can't be read here yet.</p>", esc(&name))));
+     };
+     let mut seen = vec![arcade_ledger::inscnames::norm(site_id)];
+@@ -2473,6 +2492,18 @@ mod tests {
+         assert!(r["sites"].as_array().is_some_and(|s| s.is_empty()), "{r}");
+     }
+ 
++    /// A dns site map is looked up by its own order: "/" itself first, and no hash or mount of a deploy's.
++    #[test]
++    fn a_dns_map_has_its_own_order() {
++        let (a, b) = (format!("{}i0", "aa".repeat(32)), format!("{}i0", "bb".repeat(32)));
++        let d = arcade_ledger::dnssites::map_of(&json!({"p": "dns", "op": "config", "name": "x.doge", "map": {"/": a, "/index.html": b, "/about.html": b}, "sha256": {"/": "00"}})).unwrap();
++        let get = |path: &str| lookup(&[], &d, path).0;
++        assert_eq!(get("/"), Some(Found { id: a.clone(), entry: "/".into(), sha256: None }));
++        assert_eq!(get(""), Some(Found { id: a, entry: "/".into(), sha256: None }));
++        assert_eq!(get("/about/"), Some(Found { id: b, entry: "/about.html".into(), sha256: None }));
++        assert_eq!(get("/nope"), None);
++    }
++
+     /// Deploys by id, as deploy_lookup fetches a mounted one. Ids are 64 hex, as inscnames::norm keeps them.
+     fn did(n: u8) -> String {
+         hex::encode([n; 32])
+diff --git a/docs/ARCADENAMES.md b/docs/ARCADENAMES.md
+index 651acd27..c9cfea15 100644
+--- a/docs/ARCADENAMES.md
++++ b/docs/ARCADENAMES.md
+@@ -273,6 +273,20 @@ A name that changes hands has no site until its new holder deploys; blocks and m
+ same chain, whoever holds them. An arcade's `ord.inscribe` signs the reveal with the wallet's own key, so a deploy sent
+ from the wallet holding the name is made by its holder.
+ 
++## Sites in dns records
++
++A name is a `{"p":"dns"}` inscription, and the same protocol has records for it (https://github.com/jonheaven/dns, spec
++§5.8, §7.1 and §7.3). A site saved that way opens in every reader of dns, and here too (`arcade_ledger::dnssites`):
++
++- `{"p":"dns","op":"config","name","map":{path: id}}`: this inscription is the site;
++- `{"p":"dns","op":"config","name","site":"<id>"}`: the site is that inscription: a page, a map, or a deploy v2;
++- `"site":""` clears it. A JSON claim may carry the same fields.
++
++One counts when it is a single reveal that went to the name's holder and was signed by that address's key, with a commit at
++most 30 blocks older. The lock may be the one a deploy uses or the one that checks each push (`committed-envelope.md` there).
++**Of the records, deploys and dns records that count, the newest is the site**, so every site made before this keeps opening
++until its holder saves a newer one. `mount`, `sha256` and deploy keys are a deploy's only. `url` and `cname` aren't followed.
++
+ ## Libraries: inscribe once, used by id (2026-12-07)
+ 
+ A library is a block set: its files as inscriptions and one deploy that maps their paths, marked
+-- 
+2.45.2.windows.1
+
