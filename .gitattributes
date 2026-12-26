@@ -1,1 +1,3 @@
 *.patch -text
+# A patch must keep its line endings, on Windows too.
+*.patch -text

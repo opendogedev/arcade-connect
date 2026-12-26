@@ -33,7 +33,8 @@ This is fine for showing a book, but it trusts our server, so it should be treat
 
 ## 3. Index ÐMP from the chain (the real answer)
 
-ARCADE already keeps its own Dogecoin chain and walks ord, so it can read ÐMP itself and trust nobody:
+ARCADE already keeps its own Dogecoin chain and walks ord, so it can read ÐMP itself and trust nobody. A patch that does
+this for binary listings is in [`dmp-listings/`](dmp-listings/) (view only, not compiled yet). The whole job:
 
 - **Compact orders** (`compact-orders.md`): a `list` inscription carries the seller's SINGLE|ANYONECANPAY
   (`0x83`) signature, key, dog outpoint, price and payout. The indexer rebuilds the same seller PSDT

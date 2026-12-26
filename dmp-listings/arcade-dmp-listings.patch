@@ -1,0 +1,1752 @@
+From 52a7718b4ebc2cb78f5387d05733e67c51904480 Mon Sep 17 00:00:00 2001
+From: jonheaven <194039+jonheaven@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:29:40 -0700
+Subject: [PATCH] =?UTF-8?q?Dogecoin:=20show=20doginals=20for=20sale=20on?=
+ =?UTF-8?q?=20=C3=90MP,=20read=20from=20this=20arcade's=20own=20chain?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+ÐMP (https://github.com/jonheaven/dmp, CC0) is an open order book kept on Dogecoin: a seller's signature in one 80-byte
+OP_RETURN. An arcade already keeps the blocks, so it can read those listings and check them without asking any server.
+
+A new opt-in index, dmp (arcade_ledger::dmp), keeps one row a listing from block 6,500,600. Whether a listing stands is
+worked out when asked, from the arcade's own coins, so a sale needs no update and a reorg only takes rows back. It has no
+journals or segments and touches no consensus rule.
+
+- explorer.dmp: the book, one seller's, or the listing of one inscription or several.
+- /r/ords/dmp, and a `dmp` key on pieces and collections. Never among `asks`: swap.take can't fill a ÐMP listing.
+- The window: Explorer, For sale, and a line on an inscription's page.
+
+View only: nothing here buys, lists or signs. Bids, auctions and inscribed (JSON) listings are not read yet (docs/DMP.md).
+
+Tests: ÐMP's published cases, a real mainnet listing, and list, relist, sale and reorg on a made-up chain.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/arcade-cli/src/main.rs                 |   1 +
+ crates/arcade-desktop/dist/app.js             |   2 +-
+ crates/arcade-desktop/dist/chains.js          |   7 +-
+ crates/arcade-desktop/dist/explorer.js        |  24 +-
+ crates/arcade-ledger/src/dmp.rs               | 452 ++++++++++++++++++
+ crates/arcade-ledger/src/lib.rs               |   1 +
+ crates/arcade-ledger/src/ord.rs               |  20 +
+ .../tests/data/dmp_binary_vectors.json        | 364 ++++++++++++++
+ crates/arcade-ledger/tests/dmp_chain.rs       | 274 +++++++++++
+ crates/arcaded/src/chains.rs                  |  23 +-
+ crates/arcaded/src/commands.rs                |   1 +
+ crates/arcaded/src/explorer.rs                |  67 ++-
+ crates/arcaded/src/ordmarket.rs               |  26 +-
+ crates/arcaded/src/sizes.rs                   |   3 +-
+ docs/DMP.md                                   |  84 ++++
+ 15 files changed, 1330 insertions(+), 19 deletions(-)
+ create mode 100644 crates/arcade-ledger/src/dmp.rs
+ create mode 100644 crates/arcade-ledger/tests/data/dmp_binary_vectors.json
+ create mode 100644 crates/arcade-ledger/tests/dmp_chain.rs
+ create mode 100644 docs/DMP.md
+
+diff --git a/crates/arcade-cli/src/main.rs b/crates/arcade-cli/src/main.rs
+index 322d32c4..af783f47 100644
+--- a/crates/arcade-cli/src/main.rs
++++ b/crates/arcade-cli/src/main.rs
+@@ -46,6 +46,7 @@ const HELP: &str = "arcade — Arcade V1.0
+                        dogefeed                        doge, dgb, dgbtest, pep, peptest, flop, wjk, shic (DogeFeed, DigiFeed, PepeFeed, FlopFeed, WojakFeed, ShibaFeed)
+                        messages                        Pepecoin testnet only (always on there)
+                        dunes (Dogecoin), runes (Bitcoin)  coming
++                       dmp                             doge, dogetest; needs ord (doginals for sale on ÐMP)
+                      while another chain is still being installed, the add waits in the queue (checked first)
+   arcade chain queue                        chains waiting to be installed, next first
+   arcade chain unqueue <key>                take a chain out of the install queue
+diff --git a/crates/arcade-desktop/dist/app.js b/crates/arcade-desktop/dist/app.js
+index 57a95024..b046cdc9 100644
+--- a/crates/arcade-desktop/dist/app.js
++++ b/crates/arcade-desktop/dist/app.js
+@@ -355,7 +355,7 @@ function chainChips(c) {
+   if (x) out.push(x.same === true ? chip(`ledger matches ours to ${num(x.at)}`, "on") : x.same === false ? chip(`ledger differs from ours at ${num(x.at)}`, "bad") : chip(`ledger at ${num(x.h)}`));
+   return out;
+ }
+-const IX_NAMES = { addresses: "addresses", ord: "inscriptions", tokens: "tokens", names: "names", maps: "maps", hdplay: "games", ledger: "arcade ledger", profiles: "profiles", messages: "messages" };
++const IX_NAMES = { addresses: "addresses", ord: "inscriptions", tokens: "tokens", names: "names", maps: "maps", hdplay: "games", ledger: "arcade ledger", profiles: "profiles", messages: "messages", dmp: "ÐMP listings" };
+ // An arcade's round trip (mesh.overview ping_ms, the least of its link's last pings): "—" when not linked or not
+ // timed yet; marked when the link goes through a relay.
+ function pingPill(a) {
+diff --git a/crates/arcade-desktop/dist/chains.js b/crates/arcade-desktop/dist/chains.js
+index d3d07ab5..a97abcd2 100644
+--- a/crates/arcade-desktop/dist/chains.js
++++ b/crates/arcade-desktop/dist/chains.js
+@@ -21,10 +21,11 @@
+     ["dogefeed", "DogeFeed", "D:// social posts, comments, quotes, likes, follows and tips (DogeFeed and arcades as registrars); serves the D:// indexer API", true, "dogefeed"],
+     ["runes", "Runes", "coming: Bitcoin's fungible tokens", false, "runes"],
+     ["dunes", "Dunes", "Dogecoin's runes-style tokens: etchings, mints, transfers and balances on coins (from block 5,084,000; coins holding dunes stay out of plain sends)", true, "dunes"],
++    ["dmp", "ÐMP listings", "doginals for sale on the open ÐMP order book, read from Dogecoin itself (from block 6,500,600; needs ord; view only)", true, "dmp"],
+   ];
+   const RIDERS = ["names", "maps", "tokens"];
+   // Indexes that need ord: ticking one ticks ord, unticking ord unticks them.
+-  const NEEDS_ORD = [...RIDERS, "collections"];
++  const NEEDS_ORD = [...RIDERS, "collections", "dmp"];
+   let chains = [], open = null, mode = "full", watching = null, poll = null, showHidden = false;
+ 
+   const msg = (text, bad) => say("c-msg", text, bad);
+@@ -253,7 +254,7 @@
+     }));
+     const noIdx = mode === "chain", light = mode === "light";
+     // Runes only on Bitcoin, dunes only on Dogecoin: other chains don't list them.
+-    $("c-idx").replaceChildren(...INDEXES.filter(([, , , , needs]) => (needs !== "runes" || c.runes) && (needs !== "dunes" || c.dunes) && (needs !== "dogefeed" || c.dogefeed)).map(([k, t, d, ok, needs]) => {
++    $("c-idx").replaceChildren(...INDEXES.filter(([, , , , needs]) => (needs !== "runes" || c.runes) && (needs !== "dunes" || c.dunes) && (needs !== "dmp" || c.dmp) && (needs !== "dogefeed" || c.dogefeed)).map(([k, t, d, ok, needs]) => {
+       const can = ok && !light && (!noIdx || k === "addresses") && (needs !== "ord" || c.ord) && (k !== "tokens" || c.tokens);
+       const l = document.createElement("label");
+       l.className = can ? "" : "off";
+@@ -769,7 +770,7 @@
+     const can = st.arcade ? [] : st.mode === "chain" ? INDEXES.filter(([k]) => k === "addresses" && !have.includes(k))
+       : st.mode === "full" || st.mode === "shared"
+       ? INDEXES.filter(([k, , , ok, needs]) => ok && !have.includes(k) && (needs !== "ord" || info.ord) && (k !== "tokens" || info.tokens)
+-          && (needs !== "runes" || info.runes) && (needs !== "dunes" || info.dunes) && (needs !== "dogefeed" || info.dogefeed)) : [];
++          && (needs !== "runes" || info.runes) && (needs !== "dunes" || info.dunes) && (needs !== "dmp" || info.dmp) && (needs !== "dogefeed" || info.dogefeed)) : [];
+     add.replaceChildren(...(can.length ? [Object.assign(document.createElement("h3"), { textContent: `Indexes you can add to ${st.name}` })] : []),
+       ...can.map(([k, t, d]) => {
+         const row = document.createElement("div"); row.className = "addrow";
+diff --git a/crates/arcade-desktop/dist/explorer.js b/crates/arcade-desktop/dist/explorer.js
+index 65f723c3..93e9617d 100644
+--- a/crates/arcade-desktop/dist/explorer.js
++++ b/crates/arcade-desktop/dist/explorer.js
+@@ -5,13 +5,13 @@
+   const coinEl = (c) => coinLogo(c.key, c.name, "span", "coin");
+   const SECTIONS = [
+     ["home", "Overview"], ["blocks", "Blocks"], ["mempool", "Mempool"], ["rich", "Rich list", "addresses"], ["inscriptions", "Inscriptions", "ord"],
+-    ["collections", "Collections", "collections"], ["tokens", "Tokens", "tokens|dunes"], ["names", "Names", "names"], ["maps", "Maps", "maps"], ["dogefeed", "DogeFeed", "dogefeed"], ["ledger", "Arcade ledger", "ledger"],
++    ["collections", "Collections", "collections"], ["sale", "For sale", "dmp"], ["tokens", "Tokens", "tokens|dunes"], ["names", "Names", "names"], ["maps", "Maps", "maps"], ["dogefeed", "DogeFeed", "dogefeed"], ["ledger", "Arcade ledger", "ledger"],
+     // Omni Layer (Litecoin testnet), from the operator's OmniLite sidecar when one is named (explorer.omni*).
+     ["omni", "Omni", "omni"],
+     // Runes join here (with its index key) when that index exists. Dunes (Dogecoin) are under Tokens: DRC-20 | Dunes.
+   ];
+   // Pages and the index each needs; a page comes online only when its index is on the chain.
+-  const NEEDS = { rich: "addresses", collections: "collections", collection: "collections", inscriptions: "ord", inscription: "ord", tokens: "tokens|dunes", token: "tokens", dunes: "dunes", dune: "dunes", names: "names", name: "names", maps: "maps", map: "maps", dogefeed: "dogefeed", dfpost: "dogefeed", dfaddr: "dogefeed", ledger: "ledger", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", omni: "omni", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni" };
++  const NEEDS = { rich: "addresses", collections: "collections", collection: "collections", inscriptions: "ord", inscription: "ord", tokens: "tokens|dunes", token: "tokens", dunes: "dunes", dune: "dunes", sale: "dmp", names: "names", name: "names", maps: "maps", map: "maps", dogefeed: "dogefeed", dfpost: "dogefeed", dfaddr: "dogefeed", ledger: "ledger", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", omni: "omni", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni" };
+   const DETAIL_PARENT = { collection: "collections", block: "blocks", tx: "blocks", address: "home", inscription: "inscriptions", token: "tokens", dunes: "tokens", dune: "tokens", name: "names", map: "maps", dfpost: "dogefeed", dfaddr: "dogefeed", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni", tag: "home", results: "home" };
+ 
+   let chains = [], chain = null, sum = null, page = "home", arg = null, seq = 0;
+@@ -609,6 +609,17 @@
+       r.items.length ? table([["Name"], ["Winning inscription", 1]], r.items.map((x) => ({ go: () => go("name", x.name), cells: [[h("span", { class: "mono" }, x.name)], [`#${fmt(x.number)}`, 1]] })))
+         : h("div", { class: "x-empty" }, "No names claimed yet."), pager(total, size, page, "names")));
+   }
++  // ÐMP listings (docs/DMP.md): doginals for sale, read from the chain. Buying is not here yet.
++  async function vSale() {
++    const size = 50, page = pageOf();
++    const r = await xapi("explorer.dmp", { chain: chain.key, offset: (page - 1) * size, n: size });
++    return sect(`For sale · ${fmt(r.total)}`, null, h("div", {}, pager(r.total, size, page, "sale"),
++      r.items.length ? table([["Inscription"], ["Price", 1], ["Seller"], ["Listed"]], r.items.map((l) => ({ go: () => go("inscription", l.id), cells: [
++        [h("span", {}, l.number != null ? `#${fmt(l.number)}` : short(l.id, 12, 6), l.also.length ? h("span", { class: "faint" }, ` + ${fmt(l.also.length)} on the same coin`) : "")],
++        [coins(l.price), 1], [addrLink(l.seller, l.seller_tag)], [h("span", { class: "faint" }, l.spending ? "being bought or moved now" : when(l.time))]] })))
++        : h("div", { class: "x-empty" }, "Nothing for sale right now."), pager(r.total, size, page, "sale"),
++      h("p", { class: "x-note" }, "Listings on ÐMP, an open order book kept on Dogecoin. Each one is read from the chain, and its seller's signature checked.")));
++  }
+   async function vMaps() {
+     const size = 50, page = pageOf();
+     const r = await xapi("explorer.maps", { chain: chain.key, offset: (page - 1) * size, n: size });
+@@ -796,6 +807,11 @@
+     // "In collection: Name #k" (collections index, here or on the mesh).
+     const inColl = has("collections") ? (await xapi("explorer.collection_of", { chain: chain.key, id: i.id }).catch(() => null))?.collections || [] : [];
+     const collRow = inColl.length ? ["In collection", h("span", {}, ...inColl.flatMap((x, k) => [k ? " · " : "", link(x.number != null ? `${x.name} #${fmt(x.number)}` : x.name, "collection", x.kind === "known" ? `known:${x.slug}` : x.id)]))] : null;
++    // Its ÐMP listing, if it is for sale (docs/DMP.md).
++    const sale = has("dmp") ? (await xapi("explorer.dmp", { chain: chain.key, id: i.id }).catch(() => null))?.listing : null;
++    const saleRow = sale ? ["For sale", h("span", {}, h("b", {}, coins(sale.price)), " on ÐMP · ", link("the listing", "tx", sale.txid),
++      sale.also.length || sale.id !== i.id ? h("span", { class: "faint" }, ` · sells the whole coin, ${fmt(sale.also.length + 1)} inscriptions`) : "",
++      sale.spending ? h("span", { class: "faint" }, " · being bought or moved now") : "")] : null;
+     // From another arcade: whether this arcade's /content could read its bytes from the chain (namesites.rs Vouched).
+     const vouchRow = i._mesh || i.from_arcade ? ["Content", contentVouch(i.id)] : null;
+     const monosRow = i._mesh?.monos ? ["Source", monosNote(i._mesh)] : null;
+@@ -814,7 +830,7 @@
+     return h("div", {}, crumbs(link("Inscriptions", "inscriptions"), `#${fmt(i.n)}`),
+       head(`Inscription #${fmt(i.n)}`, h("span", { class: "chip ins" }, ct || "no type"), i.burned != null ? pill("burned", false) : "", i.from_arcade || i._mesh ? "" : contentLink(`/content/${i.id}`, `Inscription #${fmt(i.n)}`)),
+       h("div", { class: "x-split" }, preview(i, true),
+-        kv([["Id", h("span", { class: "mono" }, i.id)], monosRow, collRow, partRow, vouchRow, markRowV, ["Holder", i.owner ? addrLink(i.owner, i.owner_tag) : h("span", { class: "faint" }, i.burned != null ? `burned at ${fmt(i.burned)}` : "—")],
++        kv([["Id", h("span", { class: "mono" }, i.id)], monosRow, saleRow, collRow, partRow, vouchRow, markRowV, ["Holder", i.owner ? addrLink(i.owner, i.owner_tag) : h("span", { class: "faint" }, i.burned != null ? `burned at ${fmt(i.burned)}` : "—")],
+           i.at && ["Location", link(short(i.at, 12, 10), "tx", i.at.split(":")[0], "mono")], ["Inscribed", h("span", {}, link(`block ${fmt(i.h)}`, "block", String(i.h)), i.time ? ` · ${when(i.time)}` : "")],
+           ["Content type", i.ct || "—"], ["Size", `${fmt(i.size)} bytes · ${i.pieces} piece${i.pieces === 1 ? "" : "s"}`], i.proto && ["Protocol", i.proto],
+           i.delegate && ["Delegate", link(short(i.delegate, 12, 6), "inscription", i.delegate, "mono")], i.parent && ["Parent", link(short(i.parent, 12, 6), "inscription", i.parent, "mono")],
+@@ -1238,7 +1254,7 @@
+       a.balances.length ? table([["Property"], ["Id", 1], ["Balance", 1], ["Reserved", 1]], a.balances.map((x) => ({ go: () => go("oprop", String(x.propertyid)),
+         cells: [[x.name || "—"], [String(x.propertyid), 1], [x.balance, 1], [x.reserved ?? "", 1]] }))) : h("div", { class: "x-empty" }, "No Omni balances."));
+   }
+-  const VIEWS = { collections: vCollections, collection: vCollection, home: vHome, blocks: vBlocks, mempool: vMempool, rich: vRich, inscriptions: vInscriptions, tokens: vTokens, names: vNames, maps: vMaps, dogefeed: vDogeFeed, dfpost: vDfPost, dfaddr: vDfAddr, ledger: vLedger,
++  const VIEWS = { collections: vCollections, collection: vCollection, home: vHome, blocks: vBlocks, mempool: vMempool, rich: vRich, inscriptions: vInscriptions, tokens: vTokens, names: vNames, sale: vSale, maps: vMaps, dogefeed: vDogeFeed, dfpost: vDfPost, dfaddr: vDfAddr, ledger: vLedger,
+     block: vBlock, tx: vTx, address: vAddress, inscription: vInscription, token: vToken, name: vName, map: vMap, dunes: vDunes, dune: vDune,
+     ltokens: vLTokens, linscs: vLInscs, ltoken: vLToken, linsc: vLInsc, tag: vTag, results: vResults,
+     omni: vOmni, oprop: vOProp, otx: vOTx, oblock: vOBlock, oaddr: vOAddr };
+diff --git a/crates/arcade-ledger/src/dmp.rs b/crates/arcade-ledger/src/dmp.rs
+new file mode 100644
+index 00000000..8d87260c
+--- /dev/null
++++ b/crates/arcade-ledger/src/dmp.rs
+@@ -0,0 +1,452 @@
++//! ÐMP listings (docs/DMP.md): doginals for sale, read from Dogecoin itself.
++//!
++//! ÐMP is an open order book by Jon Heaven, CC0: https://github.com/jonheaven/dmp. A seller signs "this coin in, this
++//! much paid to me" (SIGHASH_SINGLE | ANYONECANPAY) and puts the signature on the chain in one 80-byte OP_RETURN. Anybody
++//! can finish that transaction and buy. This file reads the listings (its "binary asks", compact-orders.md §18 and §20)
++//! and checks them; it builds and signs nothing.
++//!
++//! The index keeps only the notes themselves, one row each. Whether a listing stands is worked out when somebody asks,
++//! from the coins this arcade keeps: a listing stands while its coin is unspent. So there is nothing to update when a
++//! doginal is sold or moved, and a reorg only has to take rows back.
++//!
++//! Table (C = chain number):
++//!   addon.dmp.v1.ask  C | first 6 bytes of the coin's txid | vout u8 | height u32 | position u32
++//!                     -> the note's txid 32 | block time u32 | the ask's 78 bytes
++
++use crate::ord;
++use arcade_chain::hash::{hash160, sha256d};
++use arcade_chain::params::ChainParams;
++use arcade_chain::{Hash256, OutPoint, Tx};
++use arcade_chaindb::{BlockCtx, ChainDb, Indexer};
++use arcade_store::key::be_u32;
++use arcade_store::{KeyBuf, Result, TableDef};
++use serde_json::{json, Value};
++
++pub const INDEX: &str = "dmp.v1";
++pub const ASK: &str = "addon.dmp.v1.ask";
++pub const TABLES: &[&str] = &[ASK];
++/// The first Dogecoin block whose notes count (§20.1). The testnet counts from its first block.
++pub const START_DOGE: u32 = 6_500_600;
++
++/// ÐMP's code: the first byte of the OP_RETURN's data.
++pub const CODE: u8 = 0xd2;
++const KIND_ASK: u8 = 1;
++const ASK_LEN: usize = 78;
++/// Prices are written in units of 0.001 DOGE.
++pub const UNIT: u64 = 100_000;
++const HASH_TYPE: u8 = 0x83;
++
++/// The first height read on a chain; None where ÐMP isn't.
++pub fn start_of(p: &ChainParams) -> Option<u32> {
++    match p.key {
++        "doge" => Some(START_DOGE),
++        "dogetest" => Some(0),
++        _ => None,
++    }
++}
++
++// ---------------- the note (§18, §20.3) ----------------
++
++/// A ÐMP note in an output script: (version, kind, the bytes after them). None for any other script, and for one that
++/// isn't written exactly as §18.1 says: OP_RETURN, one push in its shortest form, 3 to 80 bytes, nothing after it.
++pub fn carrier(script: &[u8]) -> Option<(u8, u8, &[u8])> {
++    if script.first() != Some(&0x6a) {
++        return None;
++    }
++    let (at, len) = match *script.get(1)? {
++        n @ 1..=75 => (2, n as usize),
++        0x4c => match *script.get(2)? {
++            n if n > 75 => (3, n as usize),
++            _ => return None,
++        },
++        _ => return None,
++    };
++    let d = script.get(at..)?;
++    if d.len() != len || !(3..=80).contains(&len) || d[0] != CODE {
++        return None;
++    }
++    Some((d[1] >> 4, d[1] & 15, &d[2..]))
++}
++
++/// A listing as its note says it (§20.3).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Ask {
++    /// The first 6 bytes of the coin's txid, as the chain writes it.
++    pub ref6: [u8; 6],
++    pub vout: u8,
++    /// Which input of the sale the coin is, and which output pays the seller.
++    pub slot: u8,
++    /// What the seller is paid, in koinu.
++    pub net: u64,
++    /// The low 16 bits of the block the listing opens at; 0: open at once.
++    pub lock: u16,
++    /// The seller's signature, r then s.
++    pub sig: [u8; 64],
++}
++
++impl Ask {
++    /// The 78 bytes after the version and kind; None when they can't be a listing.
++    pub fn parse(b: &[u8]) -> Option<Ask> {
++        if b.len() != ASK_LEN || b[7] == 0 {
++            return None;
++        }
++        let units = u32::from_le_bytes(b[8..12].try_into().ok()?);
++        let sig: [u8; 64] = b[14..].try_into().ok()?;
++        if units == 0 || !low_s(&sig) {
++            return None;
++        }
++        Some(Ask {
++            ref6: b[..6].try_into().ok()?,
++            vout: b[6],
++            slot: b[7],
++            net: units as u64 * UNIT,
++            lock: u16::from_le_bytes([b[12], b[13]]),
++            sig,
++        })
++    }
++
++    /// The block this listing opens at, for a note in block `height` (0: open at once). 16 bits name one block within
++    /// 32,768 of the note's.
++    pub fn opens(&self, height: u32) -> u32 {
++        if self.lock == 0 {
++            return 0;
++        }
++        let base = height.saturating_sub(32_768);
++        base + (self.lock as u32 + 65_536 - base % 65_536) % 65_536
++    }
++
++    /// What the seller signed (§5.1, §5.2): the coin, the output that pays them, and the block it opens at.
++    pub fn digest(&self, coin: &OutPoint, script: &[u8], locktime: u32) -> [u8; 32] {
++        let mut b = Vec::with_capacity(180 + 9 * self.slot as usize);
++        b.extend_from_slice(&2i32.to_le_bytes());
++        b.push(1); // ANYONECANPAY: only this input
++        b.extend_from_slice(&coin.txid.0);
++        b.extend_from_slice(&coin.vout.to_le_bytes());
++        arcade_chain::encode::write_varint(&mut b, script.len() as u64);
++        b.extend_from_slice(script);
++        // A lock time only binds with an input that isn't final.
++        let sequence: u32 = if locktime == 0 { 0xffff_ffff } else { 0xffff_fffe };
++        b.extend_from_slice(&sequence.to_le_bytes());
++        arcade_chain::encode::write_varint(&mut b, self.slot as u64 + 1);
++        // SINGLE: the outputs before the seller's are left out, but how many there are is signed.
++        for _ in 0..self.slot {
++            b.extend_from_slice(&u64::MAX.to_le_bytes());
++            b.push(0);
++        }
++        b.extend_from_slice(&self.net.to_le_bytes());
++        arcade_chain::encode::write_varint(&mut b, script.len() as u64);
++        b.extend_from_slice(script);
++        b.extend_from_slice(&locktime.to_le_bytes());
++        b.extend_from_slice(&(HASH_TYPE as u32).to_le_bytes());
++        sha256d(&b).0
++    }
++
++    /// The key that signed this listing for `coin`, if it is the key the coin pays to. A coin not paid to a plain
++    /// address (P2PKH), or one that isn't the coin the note names, has none.
++    pub fn signer(&self, coin: &OutPoint, script: &[u8], height: u32) -> Option<[u8; 33]> {
++        if coin.vout != self.vout as u32 || coin.txid.0[..6] != self.ref6 {
++            return None;
++        }
++        let owner = p2pkh(script)?;
++        let msg = secp256k1::Message::from_digest(self.digest(coin, script, self.opens(height)));
++        (0..4).find_map(|id| {
++            let id = secp256k1::ecdsa::RecoveryId::from_i32(id).ok()?;
++            let sig = secp256k1::ecdsa::RecoverableSignature::from_compact(&self.sig, id).ok()?;
++            let key = secp256k1::SECP256K1.recover_ecdsa(&msg, &sig).ok()?.serialize();
++            (hash160(&key) == *owner).then_some(key)
++        })
++    }
++
++    /// The signature as a transaction carries it: DER, then the hash type.
++    pub fn sig_hex(&self) -> String {
++        let mut v = secp256k1::ecdsa::Signature::from_compact(&self.sig).map(|s| s.serialize_der().to_vec()).unwrap_or_default();
++        v.push(HASH_TYPE);
++        hex::encode(v)
++    }
++}
++
++/// Whether the signature is in the one form nodes relay (§20.2).
++fn low_s(sig: &[u8; 64]) -> bool {
++    let Ok(s) = secp256k1::ecdsa::Signature::from_compact(sig) else { return false };
++    let mut n = s;
++    n.normalize_s();
++    n == s
++}
++
++/// The key hash of a P2PKH script.
++fn p2pkh(s: &[u8]) -> Option<&[u8; 20]> {
++    if s.len() == 25 && s[..3] == [0x76, 0xa9, 0x14] && s[23..] == [0x88, 0xac] { s[3..23].try_into().ok() } else { None }
++}
++
++/// The listing a transaction carries: only its first OP_RETURN is read (§18.1).
++pub fn ask_of(tx: &Tx) -> Option<(Ask, &[u8])> {
++    let out = tx.outputs.iter().find(|o| o.script_pubkey.first() == Some(&0x6a))?;
++    match carrier(&out.script_pubkey)? {
++        (1, KIND_ASK, body) => Some((Ask::parse(body)?, body)),
++        _ => None,
++    }
++}
++
++// ---------------- the index ----------------
++
++fn coin_key(c: u16, ref6: &[u8], vout: u8) -> Vec<u8> {
++    KeyBuf::new().u16(c).bytes(ref6).u8(vout).done()
++}
++
++pub struct DmpIndexer;
++
++impl Indexer for DmpIndexer {
++    fn name(&self) -> &'static str {
++        INDEX
++    }
++    fn tables(&self) -> Vec<TableDef> {
++        TABLES.iter().map(|t| TableDef::plain(t)).collect()
++    }
++    fn start_height(&self, p: &ChainParams) -> u32 {
++        start_of(p).unwrap_or(u32::MAX)
++    }
++    fn connect(&self, ctx: &BlockCtx) -> Result<()> {
++        for (pos, tx) in ctx.block.txs.iter().enumerate() {
++            let Some((ask, body)) = ask_of(tx) else { continue };
++            let key = KeyBuf::new().u16(ctx.params.chain_no).bytes(&ask.ref6).u8(ask.vout).u32(ctx.height).u32(pos as u32).done();
++            let row = [&tx.txid.0[..], &ctx.block.header.time.to_be_bytes(), body].concat();
++            ctx.l.put(ASK, &key, &row)?;
++        }
++        Ok(())
++    }
++}
++
++/// A row of the index.
++#[derive(Clone, Debug)]
++pub struct Note {
++    pub ask: Ask,
++    pub height: u32,
++    pub pos: u32,
++    pub txid: Hash256,
++    pub time: u32,
++}
++
++fn note(key: &[u8], v: &[u8]) -> Option<Note> {
++    // C 2 | ref 6 | vout 1 | height 4 | position 4
++    if key.len() != 17 || v.len() != 36 + ASK_LEN {
++        return None;
++    }
++    Some(Note { ask: Ask::parse(&v[36..])?, height: be_u32(key, 9), pos: be_u32(key, 13), txid: Hash256(v[..32].try_into().ok()?), time: be_u32(v, 32) })
++}
++
++// ---------------- the book, as of now ----------------
++
++/// The listing that stands on a coin made in block `made`, out of the notes that name it, with the seller's key (§6.1).
++///
++/// The newest one stands, but a seller can't ask more on the same coin: the cheaper signature is still out there and
++/// anybody can use it, so a dearer one is refused. One that opens later (§20.3) joins at the start of its block.
++pub fn standing(notes: &[Note], coin: &OutPoint, script: &[u8], made: u32, tip: u32) -> Option<(Note, [u8; 33])> {
++    let mut due: Vec<(u32, bool, &Note)> = notes
++        .iter()
++        // The coin has to be there first: made in an earlier block than the note.
++        .filter(|n| made < n.height)
++        .map(|n| {
++            let opens = n.ask.opens(n.height);
++            if opens > n.height { (opens, false, n) } else { (n.height, true, n) }
++        })
++        .filter(|(at, ..)| *at <= tip)
++        .collect();
++    due.sort_by_key(|(at, at_once, n)| (*at, *at_once, n.height, n.pos));
++    let mut now: Option<(&Note, [u8; 33])> = None;
++    for (_, _, n) in due {
++        if now.as_ref().is_some_and(|(cur, _)| n.ask.net > cur.ask.net || n.ask.sig == cur.ask.sig) {
++            continue;
++        }
++        if let Some(key) = n.ask.signer(coin, script, n.height) {
++            now = Some((n, key));
++        }
++    }
++    now.map(|(n, key)| (n.clone(), key))
++}
++
++/// A standing listing.
++#[derive(Clone, Debug)]
++pub struct Listing {
++    /// The inscription it names, and its number here.
++    pub id: String,
++    pub number: Option<u64>,
++    /// Whatever else sits on the same coin: the buyer gets all of it.
++    pub also: Vec<String>,
++    pub seller: String,
++    pub coin: OutPoint,
++    /// What the coin itself holds, in koinu.
++    pub value: u64,
++    pub key: [u8; 33],
++    pub note: Note,
++}
++
++impl Listing {
++    /// Everything a wallet needs to finish the sale (compact-orders.md §8.2), amounts in koinu.
++    pub fn json(&self) -> Value {
++        let ask = &self.note.ask;
++        json!({
++            "protocol": "dmp", "id": self.id, "number": self.number, "also": self.also, "seller": self.seller, "price": ask.net,
++            "coin": format!("{}:{}", self.coin.txid.to_hex(), self.coin.vout), "value": self.value,
++            "slot": ask.slot, "locktime": ask.opens(self.note.height), "pubkey": hex::encode(self.key), "sig": ask.sig_hex(),
++            "txid": self.note.txid.to_hex(), "height": self.note.height, "time": self.note.time,
++        })
++    }
++}
++
++/// The inscription an order on a coin names (§20.3): the one that sits lowest, and of several there the oldest.
++/// `on` is each inscription's (id, offset, number), numbers given in chain order. Returns it and the others.
++pub fn named(mut on: Vec<(String, u64, Option<u64>)>) -> Option<(String, Option<u64>, Vec<String>)> {
++    on.sort_by_key(|(_, off, n)| (*off, n.unwrap_or(u64::MAX)));
++    let mut it = on.into_iter();
++    let (id, _, number) = it.next()?;
++    Some((id, number, it.map(|(id, ..)| id).collect()))
++}
++
++/// The listing that stands on one coin, or None: no note names it, it is spent, it carries no inscription, or none of the
++/// notes was signed by the key that holds it.
++pub fn on_coin(db: &ChainDb, p: &ChainParams, op: &OutPoint) -> Result<Option<Listing>> {
++    let c = p.chain_no;
++    let Ok(vout) = u8::try_from(op.vout) else { return Ok(None) };
++    let rows = db.store(c).read(|r| r.scan_prefix(ASK, &coin_key(c, &op.txid.0[..6], vout)))?;
++    let notes: Vec<Note> = rows.iter().filter_map(|(k, v)| note(k, v)).collect();
++    if notes.is_empty() {
++        return Ok(None);
++    }
++    let (Some(coin), Some(tip)) = (db.coin(p, op)?, db.tip(c)?) else { return Ok(None) };
++    let Some((note, key)) = standing(&notes, op, &coin.script, coin.height, tip.height) else { return Ok(None) };
++    let Some((id, number, also)) = named(ord::on_coin_at(db, p, op)) else { return Ok(None) };
++    Ok(Some(Listing { id, number, also, seller: ord::holder(p, &coin.script), coin: *op, value: coin.value, key, note }))
++}
++
++/// The listing on the coin an inscription (its id or number) sits on. It sells everything on that coin, so
++/// [`Listing::id`] can be another inscription there and this one in [`Listing::also`].
++pub fn of_inscription(db: &ChainDb, p: &ChainParams, id: &str) -> Result<Option<Listing>> {
++    match ord::location(db, p, id) {
++        Some((op, _)) => on_coin(db, p, &op),
++        None => Ok(None),
++    }
++}
++
++/// Every standing listing, newest first. Each note is looked at again, the dead ones too, so the caller keeps the answer
++/// until the next block.
++pub fn book(db: &ChainDb, p: &ChainParams) -> Result<Vec<Listing>> {
++    let c = p.chain_no;
++    // The coins the notes name, each once.
++    let mut refs: Vec<([u8; 6], u8)> = Vec::new();
++    db.store(c).read(|r| {
++        r.for_each_prefix(ASK, &KeyBuf::new().u16(c).done(), |k, _| {
++            if let Some(ref6) = k.get(2..8).and_then(|b| <[u8; 6]>::try_from(b).ok()) {
++                let one = (ref6, k[8]);
++                if refs.last() != Some(&one) {
++                    refs.push(one);
++                }
++            }
++            Ok(true)
++        })
++    })?;
++    let mut out = Vec::new();
++    for (ref6, vout) in refs {
++        for op in ord::coins_starting(db, p, &ref6, vout as u32)? {
++            out.extend(on_coin(db, p, &op)?);
++        }
++    }
++    out.sort_by(|a, b| (b.note.height, b.note.pos).cmp(&(a.note.height, a.note.pos)));
++    Ok(out)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// ÐMP's own test cases, as published (https://github.com/jonheaven/dmp, vectors/dmp_binary_vectors.json).
++    fn vectors() -> Value {
++        serde_json::from_str(include_str!("../tests/data/dmp_binary_vectors.json")).unwrap()
++    }
++    fn unhex(v: &Value) -> Vec<u8> {
++        hex::decode(v.as_str().unwrap()).unwrap()
++    }
++    fn coins(case: &Value) -> Vec<(OutPoint, Vec<u8>)> {
++        let coin = |x: &Value| {
++            // A txid is shown backwards.
++            let mut id: [u8; 32] = unhex(&x["txid"]).try_into().unwrap();
++            id.reverse();
++            (OutPoint { txid: Hash256(id), vout: x["vout"].as_u64().unwrap() as u32 }, unhex(&x["script_hex"]))
++        };
++        case["candidates"].as_array().unwrap().iter().map(coin).collect()
++    }
++
++    #[test]
++    fn every_published_ask_reads_as_published() {
++        let v = vectors();
++        let cases = v["asks"].as_array().unwrap();
++        assert!(cases.len() >= 12);
++        for case in cases {
++            let (name, want) = (&case["name"], &case["expect"]);
++            let height = case["carrier_height"].as_u64().unwrap() as u32;
++            let spk = unhex(&case["carrier_spk_hex"]);
++            let ask = carrier(&spk).filter(|(v, k, _)| (*v, *k) == (1, KIND_ASK)).and_then(|(.., b)| Ask::parse(b));
++            let hit = ask.as_ref().and_then(|a| coins(case).into_iter().find_map(|(op, script)| Some((a.signer(&op, &script, height)?, op, script))));
++            if want["result"] != "ok" {
++                assert!(hit.is_none(), "{name} must be void");
++                continue;
++            }
++            let (ask, (key, op, script)) = (ask.unwrap(), hit.unwrap_or_else(|| panic!("{name}: no coin fits")));
++            let opens = ask.opens(height);
++            assert_eq!(format!("{}:{}", op.txid.to_hex(), op.vout), want["utxo"].as_str().unwrap(), "{name}");
++            assert_eq!(hex::encode(key), want["pubkey"].as_str().unwrap(), "{name}");
++            assert_eq!(ask.net.to_string(), want["net"].as_str().unwrap(), "{name}");
++            assert_eq!(ask.slot as u64, want["slot"].as_u64().unwrap(), "{name}");
++            assert_eq!(opens as u64, want["locktime"].as_u64().unwrap(), "{name}");
++            assert_eq!(opens > height, want["pending"].as_bool().unwrap(), "{name}");
++            assert_eq!(hex::encode(ask.digest(&op, &script, opens)), want["sighash"].as_str().unwrap(), "{name}");
++            assert_eq!(ask.sig_hex(), format!("{}83", want["sig_der_hex"].as_str().unwrap()), "{name}");
++        }
++    }
++
++    #[test]
++    fn every_published_note_is_framed_as_published() {
++        for case in vectors()["carrier"].as_array().unwrap() {
++            let spk = unhex(&case["spk_hex"]);
++            let (got, want) = (carrier(&spk), &case["expect"]);
++            match want["result"].as_str().unwrap() {
++                "ok" => {
++                    let (version, kind, body) = got.unwrap();
++                    assert_eq!((version as u64, kind as u64), (want["version"].as_u64().unwrap(), want["kind"].as_u64().unwrap()), "{}", case["name"]);
++                    assert_eq!(hex::encode(body), want["body_hex"].as_str().unwrap(), "{}", case["name"]);
++                }
++                "unknown-version" => assert_ne!(got.unwrap().0, 1, "{}", case["name"]),
++                _ => assert!(got.is_none(), "{}", case["name"]),
++            }
++        }
++    }
++
++    #[test]
++    fn every_published_lock_names_its_block() {
++        for case in vectors()["lock"].as_array().unwrap() {
++            let n = |k: &str| case[k].as_u64().unwrap() as u32;
++            let ask = Ask { ref6: [0; 6], vout: 0, slot: 1, net: UNIT, lock: n("lock") as u16, sig: [1; 64] };
++            assert_eq!(ask.opens(n("carrier_height")), n("locktime"), "{case}");
++        }
++    }
++
++    /// The first ÐMP listing published this way on Dogecoin (transaction 064ed8d4…): 10 DOGE, open at once.
++    #[test]
++    fn a_real_listing_reads() {
++        let data = "d2113bc66441bf3b0001102700000000bfae638b277b1693c2efc16b7b2d6b44146f9396eeb65f60ca583000122a9341397a9738ab80d25e99c714cd720088cffcbe5d2ad05a5a7323a28b04224040fe";
++        let script = hex::decode(format!("6a4c50{data}")).unwrap();
++        let (version, kind, body) = carrier(&script).unwrap();
++        assert_eq!((version, kind), (1, KIND_ASK));
++        let ask = Ask::parse(body).unwrap();
++        let coin = Hash256::from_hex("c3e8f03af621627d8ac36931482d6e417f5ea0ae08923dad7e253bbf4164c63b").unwrap();
++        assert_eq!(ask.ref6, coin.0[..6]);
++        assert_eq!((ask.vout, ask.slot, ask.net, ask.opens(START_DOGE)), (0, 1, 1_000_000_000, 0));
++    }
++
++    #[test]
++    fn an_order_names_the_oldest_of_the_lowest() {
++        let on = |v: &[(&str, u64, u64)]| v.iter().map(|(id, off, n)| (id.to_string(), *off, Some(*n))).collect::<Vec<_>>();
++        assert_eq!(named(on(&[("b", 0, 9), ("a", 0, 12), ("c", 5, 1)])), Some(("b".into(), Some(9), vec!["a".into(), "c".into()])));
++        assert_eq!(named(on(&[("late", 7, 1), ("low", 3, 2)])), Some(("low".into(), Some(2), vec!["late".into()])));
++        assert_eq!(named(vec![]), None);
++    }
++}
+diff --git a/crates/arcade-ledger/src/lib.rs b/crates/arcade-ledger/src/lib.rs
+index 7e21b81f..2cbc4f83 100644
+--- a/crates/arcade-ledger/src/lib.rs
++++ b/crates/arcade-ledger/src/lib.rs
+@@ -11,6 +11,7 @@ pub mod cards;
+ pub mod content;
+ pub mod digidollar;
+ pub mod hdplay;
++pub mod dmp;
+ pub mod dproto;
+ pub mod dunes;
+ pub mod engine;
+diff --git a/crates/arcade-ledger/src/ord.rs b/crates/arcade-ledger/src/ord.rs
+index 5c4ba08f..d354e5f0 100644
+--- a/crates/arcade-ledger/src/ord.rs
++++ b/crates/arcade-ledger/src/ord.rs
+@@ -2053,6 +2053,26 @@ pub fn on_coin_at(db: &ChainDb, p: &ChainParams, op: &arcade_chain::OutPoint) ->
+         .collect()
+ }
+ 
++/// The coins holding inscriptions whose txid starts with these bytes, at output `vout` (a ÐMP listing names its coin by
++/// six of them: crate::dmp). Nearly always one or none.
++pub fn coins_starting(db: &ChainDb, p: &ChainParams, first: &[u8], vout: u32) -> Result<Vec<arcade_chain::OutPoint>> {
++    let c = p.chain_no;
++    let mut out: Vec<arcade_chain::OutPoint> = Vec::new();
++    db.store(c).read(|r| {
++        r.for_each_prefix(LOC, &KeyBuf::new().u16(c).bytes(first).done(), |k, _| {
++            // C 2 | txid 32 | vout 4 | offset, inscription
++            if k.len() >= 38 && be_u32(k, 34) == vout {
++                let op = arcade_chain::OutPoint { txid: Hash256(k[2..34].try_into().unwrap()), vout };
++                if out.last() != Some(&op) {
++                    out.push(op);
++                }
++            }
++            Ok(true)
++        })
++    })?;
++    Ok(out)
++}
++
+ /// Where an inscription is now: (its coin, its offset in the coin).
+ pub fn location(db: &ChainDb, p: &ChainParams, id: &str) -> Option<(arcade_chain::OutPoint, u64)> {
+     let c = p.chain_no;
+diff --git a/crates/arcade-ledger/tests/data/dmp_binary_vectors.json b/crates/arcade-ledger/tests/data/dmp_binary_vectors.json
+new file mode 100644
+index 00000000..bc0cebbd
+--- /dev/null
++++ b/crates/arcade-ledger/tests/data/dmp_binary_vectors.json
+@@ -0,0 +1,364 @@
++{
++ "from": "https://github.com/jonheaven/dmp vectors/dmp_binary_vectors.json (CC0): its asks, carrier and lock cases",
++ "asks": [
++  {
++   "name": "ask-basic",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf70001102700000000c017c78149b1c0d1a9e78e59a98d84c4f26a0b549fac92a025fc47fb139628ad77750569c688af9caaceef33dfaa491b180293b01167a97da6ea505a88f6c00e",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "expect": {
++    "result": "ok",
++    "utxo": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458:0",
++    "pubkey": "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb",
++    "net": "1000000000",
++    "slot": 1,
++    "locktime": 0,
++    "pending": false,
++    "sighash": "f2fd6915c5731dc38aac6494c0a11a36a45950334f6361c7a2f2467e43e762b6",
++    "sig_der_hex": "3045022100c017c78149b1c0d1a9e78e59a98d84c4f26a0b549fac92a025fc47fb139628ad022077750569c688af9caaceef33dfaa491b180293b01167a97da6ea505a88f6c00e",
++    "link": "0hFYxP1-6_cAARAnAAAAAMAXx4FJscDRqeeOWamNhMTyagtUn6ySoCX8R_sTliitd3UFacaIr5yqzu8z36pJGxgCk7ARZ6l9pupQWoj2wA4"
++   }
++  },
++  {
++   "name": "ask-slot-3",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf700031027000000000fcdb7e6cbd95e91b6c47e857c280991bdf7cb7fa3535289fe9e07ccf59006773b88418a7f31ce8cd7a12b431b446752bd2ae25d8237f089259bb06f4b9f40f6",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "expect": {
++    "result": "ok",
++    "utxo": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458:0",
++    "pubkey": "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb",
++    "net": "1000000000",
++    "slot": 3,
++    "locktime": 0,
++    "pending": false,
++    "sighash": "baed0e849f3ea06ff938d5d1680a9765bd8f9ee4330dae996aa045a46b4834fc",
++    "sig_der_hex": "304402200fcdb7e6cbd95e91b6c47e857c280991bdf7cb7fa3535289fe9e07ccf590067702203b88418a7f31ce8cd7a12b431b446752bd2ae25d8237f089259bb06f4b9f40f6",
++    "link": "0hFYxP1-6_cAAxAnAAAAAA_Nt-bL2V6RtsR-hXwoCZG998t_o1NSif6eB8z1kAZ3O4hBin8xzozXoStDG0RnUr0q4l2CN_CJJZuwb0ufQPY"
++   }
++  },
++  {
++   "name": "ask-timed-pending",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf700011027000024048c1566b2f7a89701adbfb99bdc02f1b0cdddf7fa5e9bfdf912f9c48b3e35b62d49ec2df254950af2bdd780213b091ae8b430ea7c789d5d9fbaa7421703870983",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "note": "lock > carrier height: pending until block L",
++   "expect": {
++    "result": "ok",
++    "utxo": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458:0",
++    "pubkey": "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb",
++    "net": "1000000000",
++    "slot": 1,
++    "locktime": 1060,
++    "pending": true,
++    "sighash": "406d3d87903ae83d7f9644e3d6ee94ca0c80465880e7dd0b6f40d3aabe343fc0",
++    "sig_der_hex": "30450221008c1566b2f7a89701adbfb99bdc02f1b0cdddf7fa5e9bfdf912f9c48b3e35b62d022049ec2df254950af2bdd780213b091ae8b430ea7c789d5d9fbaa7421703870983",
++    "link": "0hFYxP1-6_cAARAnAAAkBIwVZrL3qJcBrb-5m9wC8bDN3ff6Xpv9-RL5xIs-NbYtSewt8lSVCvK914AhOwka6LQw6nx4nV2fuqdCFwOHCYM"
++   }
++  },
++  {
++   "name": "ask-timed-already-open",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf7000110270000e303e5726983450623a687af1b44dbbc6b408cf109f39ea917706f4ed1f295d6bf365ac17d4a2686892e7ca12d50f149d5952332a6a9df6bb6681dbf9a7a88b8eb42",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "expect": {
++    "result": "ok",
++    "utxo": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458:0",
++    "pubkey": "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb",
++    "net": "1000000000",
++    "slot": 1,
++    "locktime": 995,
++    "pending": false,
++    "sighash": "a20bb70b9678231d85e4530d8c194d933e6ec68fbd75211d34531c22be538f55",
++    "sig_der_hex": "3045022100e5726983450623a687af1b44dbbc6b408cf109f39ea917706f4ed1f295d6bf3602205ac17d4a2686892e7ca12d50f149d5952332a6a9df6bb6681dbf9a7a88b8eb42",
++    "link": "0hFYxP1-6_cAARAnAADjA-VyaYNFBiOmh68bRNu8a0CM8QnznqkXcG9O0fKV1r82WsF9SiaGiS58oS1Q8UnVlSMypqnfa7ZoHb-aeoi460I"
++   }
++  },
++  {
++   "name": "ask-lock-wraps",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf70001102700000500cf2db2aec279ce561818a996106c964948b44d24d19f3e300988a70049da9ff503b0d1fc3b9cb2f6fa7a90e3a387e857e5e5e0cd4fd5418fb4d0d21a601614ed",
++   "carrier_height": 6553590,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "note": "L mod 65536 = 5, decoded across the 65536 boundary",
++   "expect": {
++    "result": "ok",
++    "utxo": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458:0",
++    "pubkey": "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb",
++    "net": "1000000000",
++    "slot": 1,
++    "locktime": 6553605,
++    "pending": true,
++    "sighash": "ce728de95662cfafd66d06ae7f68bb4b01329c0a4204e4bc5e64944266a7d8ba",
++    "sig_der_hex": "3045022100cf2db2aec279ce561818a996106c964948b44d24d19f3e300988a70049da9ff5022003b0d1fc3b9cb2f6fa7a90e3a387e857e5e5e0cd4fd5418fb4d0d21a601614ed",
++    "link": "0hFYxP1-6_cAARAnAAAFAM8tsq7Cec5WGBiplhBslklItE0k0Z8-MAmIpwBJ2p_1A7DR_Ducsvb6epDjo4foV-Xl4M1P1UGPtNDSGmAWFO0"
++   }
++  },
++  {
++   "name": "ask-prefix-collision",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf70001102700000000c017c78149b1c0d1a9e78e59a98d84c4f26a0b549fac92a025fc47fb139628ad77750569c688af9caaceef33dfaa491b180293b01167a97da6ea505a88f6c00e",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a91457526b1a1534d4bde788253281649fc2e91dc70b88ac"
++    },
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "note": "decoy shares ref6 and vout; only the real outpoint verifies",
++   "expect": {
++    "result": "ok",
++    "utxo": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458:0",
++    "pubkey": "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb",
++    "net": "1000000000",
++    "slot": 1,
++    "locktime": 0,
++    "pending": false,
++    "sighash": "f2fd6915c5731dc38aac6494c0a11a36a45950334f6361c7a2f2467e43e762b6",
++    "sig_der_hex": "3045022100c017c78149b1c0d1a9e78e59a98d84c4f26a0b549fac92a025fc47fb139628ad022077750569c688af9caaceef33dfaa491b180293b01167a97da6ea505a88f6c00e",
++    "link": "0hFYxP1-6_cAARAnAAAAAMAXx4FJscDRqeeOWamNhMTyagtUn6ySoCX8R_sTliitd3UFacaIr5yqzu8z36pJGxgCk7ARZ6l9pupQWoj2wA4"
++   }
++  },
++  {
++   "name": "ask-wrong-key",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf7000110270000000017799151248c4dfeafe8a1be33d54e64cc7929756bd49b4763d1908672205cc60fbcfa7ca76012edd82392b8fbb7ba50e69d1b9b84208e4022783bf17ec8a1dc",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "expect": {
++    "result": "void",
++    "reason": "no candidate outpoint verifies"
++   }
++  },
++  {
++   "name": "ask-high-s",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf70001102700000000c017c78149b1c0d1a9e78e59a98d84c4f26a0b549fac92a025fc47fb139628ad888afa9639775063553110cc2055b6e3a2ac49369de0f6be18e80e32473f8133",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "expect": {
++    "result": "void",
++    "reason": "s must be low-S"
++   }
++  },
++  {
++   "name": "ask-slot-0",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf70000102700000000c017c78149b1c0d1a9e78e59a98d84c4f26a0b549fac92a025fc47fb139628ad77750569c688af9caaceef33dfaa491b180293b01167a97da6ea505a88f6c00e",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "expect": {
++    "result": "void",
++    "reason": "slot must be 1..255"
++   }
++  },
++  {
++   "name": "ask-net-0",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf70001000000000000c017c78149b1c0d1a9e78e59a98d84c4f26a0b549fac92a025fc47fb139628ad77750569c688af9caaceef33dfaa491b180293b01167a97da6ea505a88f6c00e",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "expect": {
++    "result": "void",
++    "reason": "net must be > 0"
++   }
++  },
++  {
++   "name": "ask-short",
++   "carrier_spk_hex": "6a4c4fd21158c4fd7eebf70001102700000000c017c78149b1c0d1a9e78e59a98d84c4f26a0b549fac92a025fc47fb139628ad77750569c688af9caaceef33dfaa491b180293b01167a97da6ea505a88f6c0",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "baca7ab699a20375aeeeadda3521d7137c950d0a26ee8bf5bf6ef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a914362995a6e6922a04e0b832a80bc56c33709a42d288ac"
++    }
++   ],
++   "note": "79 data bytes: wrong payload length",
++   "expect": {
++    "result": "void",
++    "reason": "ask payload must be 78 bytes"
++   }
++  },
++  {
++   "name": "ask-no-candidate",
++   "carrier_spk_hex": "6a4c50d21158c4fd7eebf70001102700000000c017c78149b1c0d1a9e78e59a98d84c4f26a0b549fac92a025fc47fb139628ad77750569c688af9caaceef33dfaa491b180293b01167a97da6ea505a88f6c00e",
++   "carrier_height": 1000,
++   "carrier_ntime": 1790000000,
++   "candidates": [
++    {
++     "txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef7eb7efdc458",
++     "vout": 0,
++     "script_hex": "76a91457526b1a1534d4bde788253281649fc2e91dc70b88ac"
++    }
++   ],
++   "expect": {
++    "result": "void",
++    "reason": "no candidate outpoint verifies"
++   }
++  }
++ ],
++ "carrier": [
++  {
++   "name": "ask-shape",
++   "spk_hex": "6a4c50d211abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
++   "expect": {
++    "result": "ok",
++    "version": 1,
++    "kind": 1,
++    "body_hex": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
++   }
++  },
++  {
++   "name": "unknown-kind",
++   "spk_hex": "6a03d21fff",
++   "expect": {
++    "result": "ok",
++    "version": 1,
++    "kind": 15,
++    "body_hex": "ff"
++   }
++  },
++  {
++   "name": "unknown-version",
++   "spk_hex": "6a03d221ff",
++   "expect": {
++    "result": "unknown-version"
++   }
++  },
++  {
++   "name": "non-minimal-push",
++   "spk_hex": "6a4c03d211ff",
++   "expect": {
++    "result": "void"
++   }
++  },
++  {
++   "name": "trailing-opcode",
++   "spk_hex": "6a03d211ff00",
++   "expect": {
++    "result": "void"
++   }
++  },
++  {
++   "name": "truncated",
++   "spk_hex": "6a05d211ff",
++   "expect": {
++    "result": "void"
++   }
++  },
++  {
++   "name": "too-long",
++   "spk_hex": "6a4c51d211ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
++   "expect": {
++    "result": "void"
++   }
++  },
++  {
++   "name": "old-three-push-framing",
++   "spk_hex": "6a01d2010102ff00",
++   "expect": {
++    "result": "void"
++   }
++  },
++  {
++   "name": "d0-dune-untouched",
++   "spk_hex": "6a01d0010205aabbccddee",
++   "expect": {
++    "result": "not-candidate"
++   }
++  }
++ ],
++ "lock": [
++  {
++   "lock": 0,
++   "carrier_height": 1000,
++   "locktime": 0
++  },
++  {
++   "lock": 1060,
++   "carrier_height": 1000,
++   "locktime": 1060
++  },
++  {
++   "lock": 5,
++   "carrier_height": 6553590,
++   "locktime": 6553605
++  },
++  {
++   "lock": 65535,
++   "carrier_height": 6553605,
++   "locktime": 6553599
++  },
++  {
++   "lock": 40000,
++   "carrier_height": 6500000,
++   "locktime": 6528064
++  }
++ ]
++}
+diff --git a/crates/arcade-ledger/tests/dmp_chain.rs b/crates/arcade-ledger/tests/dmp_chain.rs
+new file mode 100644
+index 00000000..30b1de10
+--- /dev/null
++++ b/crates/arcade-ledger/tests/dmp_chain.rs
+@@ -0,0 +1,274 @@
++//! ÐMP listings (docs/DMP.md) through a real chain store: a doginal is listed, listed again cheaper, not dearer, sold and
++//! moved; a note by a stranger, one in the coin's own block and one that opens later; and reorgs that take each back.
++//! Every signature here is a real one, made with the test's keys.
++use arcade_chain::encode::write_varint;
++use arcade_chain::hash::{hash160, merkle_root};
++use arcade_chain::params::{ChainParams, DIGIBYTE_MAIN};
++use arcade_chain::{Block, Hash256, Header, OutPoint, Tx};
++use arcade_chaindb::{BlockCtx, ChainDb, Indexer};
++use arcade_ledger::dmp::{self, Ask, DmpIndexer, UNIT};
++use arcade_store::TableDef;
++use secp256k1::{Message, PublicKey, SecretKey, SECP256K1};
++use std::sync::Arc;
++
++/// The ÐMP index from height 1 of the test chain (Dogecoin's starts at 6,500,600).
++struct FromOne;
++impl Indexer for FromOne {
++    fn name(&self) -> &'static str {
++        DmpIndexer.name()
++    }
++    fn tables(&self) -> Vec<TableDef> {
++        DmpIndexer.tables()
++    }
++    fn start_height(&self, _: &ChainParams) -> u32 {
++        1
++    }
++    fn connect(&self, ctx: &BlockCtx) -> arcade_store::Result<()> {
++        DmpIndexer.connect(ctx)
++    }
++}
++
++fn push(v: &[u8]) -> Vec<u8> {
++    assert!(v.len() <= 255);
++    let mut s = if v.len() <= 75 { vec![v.len() as u8] } else { vec![0x4c, v.len() as u8] };
++    s.extend_from_slice(v);
++    s
++}
++
++struct Key {
++    sk: SecretKey,
++    pk: Vec<u8>,
++}
++
++impl Key {
++    fn new(n: u8) -> Key {
++        let sk = SecretKey::from_slice(&[n; 32]).unwrap();
++        let pk = PublicKey::from_secret_key(SECP256K1, &sk).serialize().to_vec();
++        Key { sk, pk }
++    }
++    fn script(&self) -> Vec<u8> {
++        [vec![0x76, 0xa9, 0x14], hash160(&self.pk).to_vec(), vec![0x88, 0xac]].concat()
++    }
++}
++
++/// A transaction: inputs (txid, vout, scriptSig), none for one with a made-up coin; outputs (value, script).
++fn txn(inputs: &[(Hash256, u32, Vec<u8>)], outs: &[(u64, Vec<u8>)], nonce: u32) -> Tx {
++    let mut o = 1i32.to_le_bytes().to_vec();
++    if inputs.is_empty() {
++        write_varint(&mut o, 1);
++        o.extend_from_slice(&[0; 32]);
++        o.extend_from_slice(&u32::MAX.to_le_bytes());
++        write_varint(&mut o, 4);
++        o.extend_from_slice(&nonce.to_le_bytes());
++        o.extend_from_slice(&u32::MAX.to_le_bytes());
++    } else {
++        write_varint(&mut o, inputs.len() as u64);
++        for (prev, vout, sig) in inputs {
++            o.extend_from_slice(&prev.0);
++            o.extend_from_slice(&vout.to_le_bytes());
++            write_varint(&mut o, sig.len() as u64);
++            o.extend_from_slice(sig);
++            o.extend_from_slice(&u32::MAX.to_le_bytes());
++        }
++    }
++    write_varint(&mut o, outs.len() as u64);
++    for (v, s) in outs {
++        o.extend_from_slice(&v.to_le_bytes());
++        write_varint(&mut o, s.len() as u64);
++        o.extend_from_slice(s);
++    }
++    o.extend_from_slice(&nonce.to_le_bytes());
++    Tx::parse(&o).unwrap()
++}
++
++fn block(prev: Hash256, txs: Vec<Tx>, time: u32) -> Block {
++    let ids: Vec<_> = txs.iter().map(|t| t.txid).collect();
++    let header = Header { version: 1, prev, merkle_root: merkle_root(&ids), time, bits: 0x207fffff, nonce: 0 };
++    let mut raw = header.encode().to_vec();
++    write_varint(&mut raw, txs.len() as u64);
++    for t in &txs {
++        raw.extend_from_slice(&t.raw);
++    }
++    Block::parse(&raw).unwrap()
++}
++
++const VALUE: u64 = 100_000;
++
++struct Chain {
++    db: ChainDb,
++    p: &'static ChainParams,
++    tip: Hash256,
++    nonce: u32,
++    _dir: tempfile::TempDir,
++}
++
++impl Chain {
++    fn new() -> Chain {
++        let dir = tempfile::tempdir().unwrap();
++        let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
++        let g = block(Hash256::ZERO, vec![txn(&[], &[(50, vec![0x51])], 0)], 1);
++        let mut p: ChainParams = DIGIBYTE_MAIN.clone();
++        p.net = "dgbreg";
++        p.genesis = Box::leak(g.hash().to_hex().into_boxed_str());
++        p.genesis_header = "";
++        p.format = arcade_chain::params::PEPECOIN_TEST.format.clone();
++        let p: &'static ChainParams = Box::leak(Box::new(p));
++        db.add_indexer(p.chain_no, Arc::new(arcade_ledger::ord::OrdIndexer::new(&[]))).unwrap();
++        db.add_indexer(p.chain_no, Arc::new(FromOne)).unwrap();
++        db.connect_blocks(p, &[g.clone()]).unwrap();
++        Chain { db, p, tip: g.hash(), nonce: 1, _dir: dir }
++    }
++    fn next(&mut self) -> u32 {
++        self.nonce += 1;
++        self.nonce
++    }
++    fn mine(&mut self, mut txs: Vec<Tx>) {
++        let n = self.next();
++        txs.insert(0, txn(&[], &[(5000, vec![0x51])], n));
++        let b = block(self.tip, txs, n);
++        self.db.connect_blocks_checked(self.p, &[b.clone()], false).unwrap();
++        self.tip = b.hash();
++    }
++    fn undo(&mut self) {
++        self.tip = self.db.disconnect_tip(self.p.chain_no).unwrap().hash;
++    }
++    fn height(&self) -> u32 {
++        self.db.tip(self.p.chain_no).unwrap().unwrap().height
++    }
++    /// A text inscribed to `to`: its id and its coin.
++    fn inscribe(&mut self, text: &str, to: &Key) -> (String, OutPoint) {
++        let n = self.next();
++        let fund = txn(&[], &[(200_000, vec![0x51])], n);
++        self.mine(vec![fund.clone()]);
++        let sig = [push(b"ord"), vec![0x51], push(b"text/plain"), vec![0x00], push(text.as_bytes()), push(&[0x30; 71]), push(&[0x51])].concat();
++        let n = self.next();
++        let t = txn(&[(fund.txid, 0, sig)], &[(VALUE, to.script())], n);
++        self.mine(vec![t.clone()]);
++        (format!("{}i0", t.txid.to_hex()), OutPoint { txid: t.txid, vout: 0 })
++    }
++    /// A transaction sending a coin whole to `to`.
++    fn spend(&mut self, coin: &OutPoint, to: &Key) -> Tx {
++        let n = self.next();
++        txn(&[(coin.txid, coin.vout, push(&[0x30; 71]))], &[(VALUE, to.script())], n)
++    }
++    /// A listing of `coin`, held by `holder`, signed by `by`, for the next block: `units` of 0.001, opening at `opens` (0: now).
++    fn note(&mut self, coin: &OutPoint, holder: &Key, by: &Key, units: u32, opens: u32) -> Tx {
++        let mut ask = Ask { ref6: coin.txid.0[..6].try_into().unwrap(), vout: coin.vout as u8, slot: 1, net: units as u64 * UNIT, lock: opens as u16, sig: [0; 64] };
++        assert_eq!(ask.opens(self.height() + 1), opens);
++        let digest = ask.digest(coin, &holder.script(), opens);
++        ask.sig = SECP256K1.sign_ecdsa(&Message::from_digest(digest), &by.sk).serialize_compact();
++        let mut data = vec![dmp::CODE, 0x11];
++        data.extend_from_slice(&ask.ref6);
++        data.extend_from_slice(&[ask.vout, ask.slot]);
++        data.extend_from_slice(&units.to_le_bytes());
++        data.extend_from_slice(&ask.lock.to_le_bytes());
++        data.extend_from_slice(&ask.sig);
++        assert_eq!(data.len(), 80);
++        let n = self.next();
++        txn(&[], &[(1000, vec![0x51]), (0, [vec![0x6a], push(&data)].concat())], n)
++    }
++    /// What the coin is listed for now, in units of 0.001.
++    fn price(&self, coin: &OutPoint) -> Option<u64> {
++        dmp::on_coin(&self.db, self.p, coin).unwrap().map(|l| l.note.ask.net / UNIT)
++    }
++}
++
++#[test]
++fn a_listing_stands_until_its_coin_moves() {
++    let (seller, buyer, stranger) = (Key::new(1), Key::new(2), Key::new(3));
++    let mut ch = Chain::new();
++    let (id, coin) = ch.inscribe("for sale", &seller);
++    assert_eq!(ch.price(&coin), None, "nothing listed yet");
++
++    // Listed for 10.
++    let note = ch.note(&coin, &seller, &seller, 10_000, 0);
++    ch.mine(vec![note.clone()]);
++    let l = dmp::on_coin(&ch.db, ch.p, &coin).unwrap().expect("listed");
++    assert_eq!((l.id.as_str(), l.also.len(), l.value), (id.as_str(), 0, VALUE));
++    assert_eq!(l.seller, arcade_ledger::ord::holder(ch.p, &seller.script()));
++    assert_eq!(l.key.to_vec(), seller.pk);
++    assert_eq!((l.note.txid, l.note.height, l.note.ask.net), (note.txid, ch.height(), 10_000 * UNIT));
++    assert_eq!(dmp::of_inscription(&ch.db, ch.p, &id).unwrap().unwrap().coin, coin, "found by the inscription too");
++
++    // A stranger can't list it, however cheap.
++    let t = ch.note(&coin, &seller, &stranger, 1, 0);
++    ch.mine(vec![t]);
++    assert_eq!(ch.price(&coin), Some(10_000));
++
++    // Cheaper replaces; dearer doesn't, since the cheaper signature still works.
++    let t = ch.note(&coin, &seller, &seller, 8_000, 0);
++    ch.mine(vec![t]);
++    assert_eq!(ch.price(&coin), Some(8_000));
++    let t = ch.note(&coin, &seller, &seller, 9_000, 0);
++    ch.mine(vec![t]);
++    assert_eq!(ch.price(&coin), Some(8_000));
++
++    // Sold (or moved): gone. The block taken back: there again.
++    let sale = ch.spend(&coin, &buyer);
++    ch.mine(vec![sale.clone()]);
++    assert_eq!(ch.price(&coin), None);
++    assert!(dmp::book(&ch.db, ch.p).unwrap().is_empty());
++    assert!(dmp::of_inscription(&ch.db, ch.p, &id).unwrap().is_none(), "the buyer's coin isn't listed");
++    ch.undo();
++    assert_eq!(ch.price(&coin), Some(8_000));
++
++    // The notes' own blocks taken back, newest first.
++    ch.undo();
++    ch.undo();
++    assert_eq!(ch.price(&coin), Some(10_000));
++    ch.undo();
++    ch.undo();
++    assert_eq!(ch.price(&coin), None);
++}
++
++#[test]
++fn a_note_in_the_coins_own_block_does_not_count() {
++    let (seller, buyer) = (Key::new(1), Key::new(2));
++    let mut ch = Chain::new();
++    let (_, first) = ch.inscribe("moves", &seller);
++    let moved = ch.spend(&first, &buyer);
++    let coin = OutPoint { txid: moved.txid, vout: 0 };
++    let early = ch.note(&coin, &buyer, &buyer, 5_000, 0);
++    ch.mine(vec![moved, early]);
++    assert_eq!(ch.price(&coin), None);
++    // From the next block on it does, dearer than the one that never counted.
++    let t = ch.note(&coin, &buyer, &buyer, 6_000, 0);
++    ch.mine(vec![t]);
++    assert_eq!(ch.price(&coin), Some(6_000));
++}
++
++#[test]
++fn a_listing_can_open_later() {
++    let seller = Key::new(1);
++    let mut ch = Chain::new();
++    let (_, coin) = ch.inscribe("later", &seller);
++    let opens = ch.height() + 4;
++    let t = ch.note(&coin, &seller, &seller, 7_000, opens);
++    ch.mine(vec![t]);
++    while ch.height() < opens {
++        assert_eq!(ch.price(&coin), None, "at {}, before {opens}", ch.height());
++        ch.mine(vec![]);
++    }
++    assert_eq!(ch.price(&coin), Some(7_000));
++}
++
++#[test]
++fn the_book_is_every_standing_listing_newest_first() {
++    let (a, b) = (Key::new(1), Key::new(2));
++    let mut ch = Chain::new();
++    let (_, one) = ch.inscribe("one", &a);
++    let (_, two) = ch.inscribe("two", &b);
++    let (_, three) = ch.inscribe("three", &a);
++    // A coin with no inscription can be named, but there is nothing to sell on it.
++    let n = ch.next();
++    let plain = txn(&[], &[(VALUE, a.script())], n);
++    let bare = OutPoint { txid: plain.txid, vout: 0 };
++    ch.mine(vec![plain]);
++    for (coin, k, units) in [(&one, &a, 1_000), (&two, &b, 2_000), (&bare, &a, 9), (&three, &a, 3_000)] {
++        let t = ch.note(coin, k, k, units, 0);
++        ch.mine(vec![t]);
++    }
++    let book = dmp::book(&ch.db, ch.p).unwrap();
++    assert_eq!(book.iter().map(|l| l.coin).collect::<Vec<_>>(), vec![three, two, one]);
++    assert_eq!(ch.price(&bare), None);
++}
+diff --git a/crates/arcaded/src/chains.rs b/crates/arcaded/src/chains.rs
+index 34a88b96..33bc3c62 100644
+--- a/crates/arcaded/src/chains.rs
++++ b/crates/arcaded/src/chains.rs
+@@ -24,7 +24,7 @@ pub const MODES: &[&str] = &["light", "chain", "index", "full", "shared"];
+ /// Coins besides the home chain whose arcade posts, acts and messages can be indexed (the messages index).
+ pub const MESSAGE_CHAINS: &[&str] = &["pep", "doge", "dgb"];
+ 
+-pub const INDEXES: &[&str] = &["addresses", "messages", "ledger", "profiles", "ord", "names", "maps", "tokens", "collections", "dogefeed", "runes", "dunes"];
++pub const INDEXES: &[&str] = &["addresses", "messages", "ledger", "profiles", "ord", "names", "maps", "tokens", "collections", "dogefeed", "runes", "dunes", "dmp"];
+ /// Dunes came off this list with docs/DUNES.md (arcade_ledger::dunes).
+ pub const COMING: &[&str] = &["runes"];
+ const HOME_DEFAULT: &[&str] = &["ledger", "profiles"];
+@@ -57,6 +57,7 @@ pub fn indexer_name(index: &str) -> &'static str {
+         "ord" | "names" | "maps" | "tokens" => "ord.v1",
+         "dogefeed" => "dproto.v1",
+         "dunes" => arcade_ledger::dunes::INDEX,
++        "dmp" => arcade_ledger::dmp::INDEX,
+         _ => "",
+     }
+ }
+@@ -106,6 +107,7 @@ pub(crate) fn tables_of(index: &str) -> Vec<String> {
+         "collections" => s(arcade_ledger::collreg::TABLES),
+         "dogefeed" => s(&arcade_ledger::dproto::tables()),
+         "dunes" => s(arcade_ledger::dunes::TABLES),
++        "dmp" => s(arcade_ledger::dmp::TABLES),
+         _ => vec![],
+     }
+ }
+@@ -130,6 +132,9 @@ fn normalize(p: &ChainParams, indexes: &[String], home: bool) -> Result<Vec<Stri
+         if ix == "dunes" && p.key != "doge" {
+             return Err("dunes are a Dogecoin protocol; they aren't on ".to_string() + p.name);
+         }
++        if ix == "dmp" && arcade_ledger::dmp::start_of(p).is_none() {
++            return Err("ÐMP listings are on Dogecoin; they aren't on ".to_string() + p.name);
++        }
+         // D:// is written on Dogecoin (DogeFeed) and, by arcades, on DigiByte, Pepecoin, Flopcoin, Wojakcoin and
+         // Shibacoin (DigiFeed, PepeFeed, FlopFeed, WojakFeed, ShibaFeed) and the DigiByte and Pepecoin testnets.
+         if ix == "dogefeed" && arcade_ledger::dproto::start_of(p).is_none() {
+@@ -144,7 +149,8 @@ fn normalize(p: &ChainParams, indexes: &[String], home: bool) -> Result<Vec<Stri
+         if (ix == "ord" || is_rider(ix) || ix == "collections") && ord_start(p).is_none() {
+             return Err(format!("the {ix} index is not available on {} yet", p.name));
+         }
+-        if (is_rider(ix) || ix == "collections") && !indexes.iter().any(|i| i == "ord") && !out.iter().any(|i| i == "ord") {
++        // (ÐMP listings say what is for sale from the ord index's rows: which inscriptions sit on a coin.)
++        if (is_rider(ix) || ix == "collections" || ix == "dmp") && !indexes.iter().any(|i| i == "ord") && !out.iter().any(|i| i == "ord") {
+             out.push("ord".into());
+         }
+         if !out.contains(ix) {
+@@ -205,6 +211,7 @@ fn register_shared(node: &Node, p: &'static ChainParams, indexes: &[String], sha
+                 dunes_starts_over(node, p);
+                 node.chain.add_indexer(c, Arc::new(arcade_ledger::dunes::DunesIndexer))
+             }
++            "dmp" => node.chain.add_indexer(c, Arc::new(arcade_ledger::dmp::DmpIndexer)),
+             "ord" => {
+                 let riders: Vec<&str> = indexes.iter().map(|s| s.as_str()).filter(|i| is_rider(i)).collect();
+                 node.chain.remove_indexer(c, "ord.v1");
+@@ -1331,6 +1338,9 @@ pub fn remove_index(node: &Arc<Node>, key: &str, index: &str) -> Result<Value, S
+     if !cur.iter().any(|i| i == index) {
+         return Err(format!("{index} is not on {key}"));
+     }
++    if index == "ord" && cur.iter().any(|i| i == "dmp") {
++        return Err(format!("ÐMP listings on {} are read with the ord index; remove dmp first", p.name));
++    }
+     let c = p.chain_no;
+     let gone: Vec<String> = if index == "ord" {
+         cur.iter().filter(|i| *i == "ord" || is_rider(i) || *i == "collections").cloned().collect()
+@@ -1465,6 +1475,7 @@ fn label(p: &ChainParams, ix: &str) -> String {
+         "collections" => "Collections".into(),
+         "dogefeed" => crate::dproto::feed(p.key).map(|f| f.name).unwrap_or("DogeFeed").into(),
+         "dunes" => "Dunes".into(),
++        "dmp" => "ÐMP listings".into(),
+         _ => ix.into(),
+     }
+ }
+@@ -1656,6 +1667,7 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
+             "profiles" | "messages" => p.index_start as u64,
+             "dogefeed" => arcade_ledger::dproto::start_of(p).unwrap_or(0) as u64,
+             "dunes" => arcade_ledger::dunes::START_DOGE as u64,
++            "dmp" => arcade_ledger::dmp::start_of(p).unwrap_or(0) as u64,
+             _ => ord_start(p).unwrap_or(0) as u64,
+         };
+         let running = node.chain.indexers_for(c).contains(&name);
+@@ -1913,7 +1925,7 @@ fn quick_list(node: &Node) -> Value {
+         json!({"key": p.key, "name": p.name, "installed": (home && crate::homeinst::installed()) || installed.contains(p.key) || crate::arcsvc::runs(p), "home": home, "arcade": arcade,
+                "borrowed": crate::borrow::is_borrowed(p.key), "state": "loading…", "loading": true, "sizes": null, "offers": node.offers_for(p.key).len(),
+                "ord": !arcade && ord_start(p).is_some(), "tokens": if arcade { None } else { arcade_ledger::tokens::protocol(p).map(|x| x.0.to_uppercase()) },
+-               "dunes": p.key == "doge", "dogefeed": arcade_ledger::dproto::start_of(p).is_some(), "runes": p.key == "btc", "queued": queued_at(node, p.key),
++               "dunes": p.key == "doge", "dmp": !arcade && arcade_ledger::dmp::start_of(p).is_some(), "dogefeed": arcade_ledger::dproto::start_of(p).is_some(), "runes": p.key == "btc", "queued": queued_at(node, p.key),
+                "confirms": if arcade { Value::Null } else { confirms_row(p) }, "init_install": init_install, "init_why_not": init_why_not, "init_auto": init_auto})
+     };
+     let mut rows: Vec<Value> = ALL_CHAINS.iter().map(|p| row(p, false)).chain(crate::arcsvc::defined().map(|p| row(p, true))).collect();
+@@ -1947,7 +1959,7 @@ pub fn list(node: &Node) -> Value {
+             json!({"key": p.key, "name": p.name, "installed": st["installed"], "home": st["home"], "mode": st["mode"],
+                    "indexes": st["indexes"], "overall": st["overall"], "state": st["state"],
+                    "ord": ord_start(p).is_some(), "tokens": arcade_ledger::tokens::protocol(p).map(|x| x.0.to_uppercase()),
+-                   "dunes": p.key == "doge", "dogefeed": arcade_ledger::dproto::start_of(p).is_some(), "runes": p.key == "btc", "sizes": crate::sizes::for_chain(node, p.key),
++                   "dunes": p.key == "doge", "dmp": arcade_ledger::dmp::start_of(p).is_some(), "dogefeed": arcade_ledger::dproto::start_of(p).is_some(), "runes": p.key == "btc", "sizes": crate::sizes::for_chain(node, p.key),
+                    "init_install": init_install, "init_why_not": init_why_not, "init_auto": init_auto,
+                    "offers": node.offers_for(p.key).len(), "confirms": confirms_row(p),
+                    "borrowed": st["borrowed"] == true, "lenders": st["lenders"], "tip": st["tip"], "floor": st["floor"], "mismatch": st["mismatch"],
+@@ -2767,6 +2779,9 @@ mod home_queue_tests {
+         assert_eq!(check(pep, "full", &with(&["names"])).unwrap(), with(&["ord", "names"]), "riders bring ord");
+         assert!(check(pep, "full", &with(&["ledgr"])).unwrap_err().contains("unknown index ledgr"));
+         assert!(check(doge, "full", &with(&["dogefeed"])).is_ok());
++        // ÐMP listings: Dogecoin's, and they bring ord.
++        assert_eq!(check(doge, "full", &with(&["dmp"])).unwrap(), with(&["ord", "dmp"]));
++        assert!(check(pep, "full", &with(&["dmp"])).unwrap_err().contains("Dogecoin"));
+         // The same index for DigiFeed (2026-12-05) and PepeFeed, FlopFeed, WojakFeed, ShibaFeed (2026-12-11); not on
+         // Litecoin or Bitcoin (Taproot inscriptions; no feed there yet).
+         for k in ["ltc", "btc", "kot"] {
+diff --git a/crates/arcaded/src/commands.rs b/crates/arcaded/src/commands.rs
+index 05fa0b4f..5acfff2a 100644
+--- a/crates/arcaded/src/commands.rs
++++ b/crates/arcaded/src/commands.rs
+@@ -366,6 +366,7 @@ cmds! {
+     "explorer.tokens" Public "chain?, q?, open?, offset?, n?" "Tokens, in tick order: q, those starting with it; open: true, only those still being minted (minted under supply).";
+     "explorer.token" Public "chain?, tick, offset?, n?" "One token and a page of its holders, biggest first (n: 25, at most 100; total: how many hold it).";
+     "explorer.dunes" Public "chain?, q?, open?, offset?, n?" "Dunes (Dogecoin), newest first, a page at a time (n: 25, at most 100): id, spaced name, symbol, divisibility, premine, minted, burned, supply, mints, mint terms and whether the mint is open, holders. q: one dune by id (BLOCK:TX) or name. open: true, only those whose mint is open now, q then matching part of the name (open: how many).";
++    "explorer.dmp" Public "chain?, id?, ids?, seller?, offset?, n?" "Doginals for sale on Dogecoin through ÐMP (docs/DMP.md), newest listing first, a page at a time (n: 25, at most 100). seller: one address's. id: the listing one inscription (its id or number) sells by, or null; ids: the same for each. Prices in koinu. Read only: nothing here buys or lists.";
+     "explorer.dune" Public "chain?, id | name" "One dune: its entry, mint terms (open or closed and why), holders count, and the inscription that etched it when the ord index is kept.";
+     "explorer.dune_holders" Public "chain?, id, offset?, n?" "The coins holding a dune, with their owners and amounts (n: 25, at most 500).";
+     "explorer.dune_events" Public "chain?, id, offset?, n?" "A dune's activity, newest first: etch, mint, transfer and burn, with amounts, heights and txids.";
+diff --git a/crates/arcaded/src/explorer.rs b/crates/arcaded/src/explorer.rs
+index c22160db..a84a9372 100644
+--- a/crates/arcaded/src/explorer.rs
++++ b/crates/arcaded/src/explorer.rs
+@@ -17,7 +17,7 @@
+ use crate::node::Node;
+ use arcade_chain::params::ChainParams;
+ use arcade_chain::{Block, Hash256, OutPoint, Tx};
+-use arcade_ledger::{address, dunes, maps, names, ord, tokens};
++use arcade_ledger::{address, dmp, dunes, maps, names, ord, tokens};
+ use arcade_store::KeyBuf;
+ use arcade_store::key::be_u64;
+ use base64::Engine as _;
+@@ -156,7 +156,7 @@ pub const FORWARDABLE: &[&str] = &[
+     "explorer.msg_rows", "explorer.msg_file", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records", "explorer.activity",
+     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
+     "explorer.arc_ledger", "explorer.token_note", "explorer.prize_rows", "explorer.arc_blobs", "explorer.arc_fog_nodes",
+-    "explorer.richlist", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events", "explorer.dune_outpoints",
++    "explorer.richlist", "explorer.dmp", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events", "explorer.dune_outpoints",
+     "explorer.launch", "explorer.mint_of", "explorer.raw_txs",
+ ];
+ 
+@@ -174,7 +174,7 @@ pub const PAGE_READS: &[&str] = &[
+     "explorer.dogefeed_address", "explorer.dogefeed_keys", "explorer.earn", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records",
+     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
+     "explorer.arc_machines", "explorer.arc_nodes", "explorer.arc_blobs", "explorer.arc_fog_nodes",
+-    "explorer.msg_rows", "explorer.msg_file", "explorer.richlist", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events",
++    "explorer.msg_rows", "explorer.msg_file", "explorer.richlist", "explorer.dmp", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events",
+ ];
+ 
+ /// GET /r/explorer/<name>?args=<json>: the public read explorer.<name> (/r/explorer/chains: chains.list),
+@@ -369,6 +369,7 @@ fn needed_index(cmd: &str, req: &Value) -> Option<&'static str> {
+         "explorer.collections" | "explorer.collection" | "explorer.collection_of" => "collections",
+         "explorer.dogefeed" | "explorer.dogefeed_tx" | "explorer.dogefeed_inscription" | "explorer.dogefeed_address" => "dogefeed",
+         "explorer.msg_file" => "messages",
++        "explorer.dmp" => "dmp",
+         "explorer.dunes" | "explorer.dune" | "explorer.dune_holders" | "explorer.dune_events" | "explorer.dune_outpoints" => "dunes",
+         "explorer.msg_rows" => match req["table"].as_str() {
+             Some("profile") => "profiles",
+@@ -1596,6 +1597,11 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
+             v["top"] = json!(hs.iter().map(|(o, a, tr)| json!({"address": a, "tag": tag_of(&x, a), "overall": o.to_string(), "transferable": tr})).collect::<Vec<_>>());
+             Ok(v)
+         }
++        "explorer.dmp" => {
++            x.need("dmp")?;
++            x.need("ord")?;
++            dmp_read(&x, req, n(25, 100))
++        }
+         // Dunes (docs/DUNES.md): the list newest first (or one by id / name with `q`), one dune, its
+         // holders (coins holding it, with their owners) and its events, newest first.
+         "explorer.dunes" => {
+@@ -2392,6 +2398,59 @@ fn waiting(x: &Ctx) -> Result<Vec<(u64, Vec<u8>)>, String> {
+     x.node.chain.mempool(x.c()).map_err(e)
+ }
+ 
++/// Every ÐMP listing that stands (docs/DMP.md), kept until a block is added or taken back, or either index reads on.
++fn dmp_book(x: &Ctx) -> Result<std::sync::Arc<Vec<dmp::Listing>>, String> {
++    type At = (Option<Hash256>, Option<u32>, Option<u32>);
++    type Kept = std::collections::HashMap<u16, (At, std::sync::Arc<Vec<dmp::Listing>>)>;
++    static KEPT: std::sync::OnceLock<std::sync::Mutex<Kept>> = std::sync::OnceLock::new();
++    let (db, c) = (&x.node.chain, x.c());
++    let read_to = |name: &str| db.indexed_to(c, name).ok().flatten();
++    let at: At = (db.tip(c).map_err(e)?.map(|t| t.hash), read_to(dmp::INDEX), read_to("ord.v1"));
++    let kept = KEPT.get_or_init(Default::default);
++    if let Some((was, book)) = kept.lock().unwrap().get(&c) {
++        if *was == at {
++            return Ok(book.clone());
++        }
++    }
++    let book = std::sync::Arc::new(dmp::book(db, x.p).map_err(e)?);
++    kept.lock().unwrap().insert(c, (at, book.clone()));
++    Ok(book)
++}
++
++/// explorer.dmp: ÐMP listings, one inscription's, several inscriptions', or a page of the book.
++fn dmp_read(x: &Ctx, req: &Value, n: u64) -> R {
++    let db = &x.node.chain;
++    let row = |l: &dmp::Listing| {
++        let mut v = l.json();
++        v["seller_tag"] = json!(tag_of(x, &l.seller));
++        // A transaction spending the coin waits for a block: somebody is buying it, or the seller moves it.
++        v["spending"] = json!(db.mempool_spender(x.c(), &l.coin).ok().flatten().is_some());
++        v
++    };
++    let one = |id: &str| -> R { Ok(dmp::of_inscription(db, x.p, id).map_err(e)?.map_or(Value::Null, |l| row(&l))) };
++    let text = |v: &Value| v.as_str().map(|s| s.trim().to_string()).or_else(|| v.as_u64().map(|n| n.to_string())).filter(|s| !s.is_empty());
++    let mut out = json!({"tip": tip(x), "indexed_to": db.indexed_to(x.c(), dmp::INDEX).ok().flatten(), "start": dmp::start_of(x.p), "unit": unit(x.p)});
++    if let Some(ids) = req["ids"].as_array() {
++        let mut m = serde_json::Map::new();
++        for id in ids.iter().take(500).filter_map(text) {
++            let l = one(&id)?;
++            m.insert(id, l);
++        }
++        out["listings"] = json!(m);
++    } else if let Some(id) = text(&req["id"]) {
++        out["listing"] = one(&id)?;
++    } else {
++        let book = dmp_book(x)?;
++        let seller = text(&req["seller"]);
++        let on: Vec<&dmp::Listing> = book.iter().filter(|l| seller.as_ref().is_none_or(|s| *s == l.seller)).collect();
++        let off = req["offset"].as_u64().unwrap_or(0);
++        out["total"] = json!(on.len());
++        out["offset"] = json!(off);
++        out["items"] = json!(on.into_iter().skip(off as usize).take(n as usize).map(row).collect::<Vec<_>>());
++    }
++    Ok(out)
++}
++
+ /// Counts that change only with a block (names per reading, token ticks), kept per chain until its tip moves: the
+ /// overview asks for them on every visit, and Dogecoin's names are over a million rows to count.
+ fn tip_counts(x: &Ctx, t: u32) -> ([u64; 3], u64) {
+@@ -3634,7 +3693,7 @@ fn every_index_read_names_its_index() {
+         ("explorer.collections", "collections"), ("explorer.collection", "collections"), ("explorer.collection_of", "collections"),
+         ("explorer.dogefeed", "dogefeed"), ("explorer.dogefeed_address", "dogefeed"), ("explorer.msg_file", "messages"),
+         ("explorer.dunes", "dunes"), ("explorer.dune", "dunes"), ("explorer.dune_holders", "dunes"), ("explorer.dune_events", "dunes"),
+-        ("explorer.dune_outpoints", "dunes"), ("explorer.activity", "addresses"), ("explorer.ledger_tokens", "ledger"), ("explorer.arc_storage_summary", "ledger"),
++        ("explorer.dune_outpoints", "dunes"), ("explorer.dmp", "dmp"), ("explorer.activity", "addresses"), ("explorer.ledger_tokens", "ledger"), ("explorer.arc_storage_summary", "ledger"),
+     ] {
+         assert_eq!(needed_index(c, &q), Some(ix), "{c}");
+     }
+diff --git a/crates/arcaded/src/ordmarket.rs b/crates/arcaded/src/ordmarket.rs
+index 9c106d33..c77e3636 100644
+--- a/crates/arcaded/src/ordmarket.rs
++++ b/crates/arcaded/src/ordmarket.rs
+@@ -8,6 +8,11 @@
+ //!   /r/ords/collection/<id>?chain=&offset=&n=           one collection's pieces, each with its open asks and bids
+ //!   /r/ords/piece/<id>?chain=                           one inscription, its collections, its asks and bids
+ //!   /r/ords/held/<address>?chain=&offset=&limit=        the inscriptions an address holds (explorer.held)
++//!   /r/ords/dmp?chain=doge&seller=&offset=&n=           doginals for sale through ÐMP (explorer.dmp, docs/DMP.md)
++//!
++//! On Dogecoin a piece, alone or in a collection, also carries `dmp`: its ÐMP listing, or null. The key is missing when
++//! no arcade could be asked. ÐMP listings are never among `asks`: those are orders of the swap book, taken with
++//! swap.take, and a ÐMP listing is not one.
+ 
+ use crate::node::Node;
+ use serde_json::{json, Map, Value};
+@@ -34,6 +39,13 @@ fn for_piece<'a>(all: &'a [Value], id: &str) -> (Vec<&'a Value>, Vec<&'a Value>)
+     (on.iter().copied().filter(|o| o["side"] == "ask").collect(), on.into_iter().filter(|o| o["side"] == "bid").collect())
+ }
+ 
++/// The ÐMP listings of these inscriptions (id -> listing or null); None on a chain without ÐMP, or when neither this
++/// arcade nor one on the mesh keeps them.
++fn dmp_of(node: &Node, chain: &str, ids: &[String]) -> Option<Value> {
++    arcade_ledger::dmp::start_of(arcade_chain::params::by_key(chain)?)?;
++    explorer(node, "explorer.dmp", json!({"chain": chain, "ids": ids})).ok().map(|v| v["listings"].clone())
++}
++
+ fn explorer(node: &Node, cmd: &str, req: Value) -> Result<Value, String> {
+     crate::explorer::handle_with(node, cmd, &req, false).map_err(|e| e.to_string())
+ }
+@@ -58,11 +70,16 @@ pub fn read(node: &Node, seg: &[&str], q: &Map<String, Value>) -> Result<Value,
+             let mut v = explorer(node, "explorer.collection", r)?;
+             let all = orders(node, Some(&chain));
+             if let Some(items) = v["items"].as_array_mut() {
++                let ids: Vec<String> = items.iter().filter_map(|it| it["id"].as_str().map(String::from)).collect();
++                let dmp = dmp_of(node, &chain, &ids);
+                 for it in items {
+                     let id = it["id"].as_str().unwrap_or("").to_string();
+                     let (asks, bids) = for_piece(&all, &id);
+                     it["asks"] = json!(asks);
+                     it["bids"] = json!(bids);
++                    if let Some(d) = &dmp {
++                        it["dmp"] = d[id.as_str()].clone();
++                    }
+                 }
+             }
+             Ok(v)
+@@ -73,14 +90,19 @@ pub fn read(node: &Node, seg: &[&str], q: &Map<String, Value>) -> Result<Value,
+             let colls = explorer(node, "explorer.collection_of", json!({"chain": chain, "id": full})).unwrap_or(Value::Null);
+             let all = orders(node, Some(&chain));
+             let (asks, bids) = for_piece(&all, &full);
+-            Ok(json!({"inscription": ins, "collections": colls, "asks": asks, "bids": bids}))
++            let mut v = json!({"inscription": ins, "collections": colls, "asks": asks, "bids": bids});
++            if let Some(d) = dmp_of(node, &chain, std::slice::from_ref(&full)) {
++                v["dmp"] = d[full.as_str()].clone();
++            }
++            Ok(v)
+         }
+         ["held", addr] => {
+             let mut r = pass(&["offset", "limit", "order"]);
+             r["address"] = json!(addr);
+             explorer(node, "explorer.held", r)
+         }
+-        _ => Err("not an ords read: asks, collections, collection/<id>, piece/<id> or held/<address>".into()),
++        ["dmp"] => explorer(node, "explorer.dmp", pass(&["id", "seller", "offset", "n"])),
++        _ => Err("not an ords read: asks, collections, collection/<id>, piece/<id>, held/<address> or dmp".into()),
+     }
+ }
+ 
+diff --git a/crates/arcaded/src/sizes.rs b/crates/arcaded/src/sizes.rs
+index 7d574fbe..2d9c2a2d 100644
+--- a/crates/arcaded/src/sizes.rs
++++ b/crates/arcaded/src/sizes.rs
+@@ -27,6 +27,7 @@ pub fn group_of(table: &str) -> Option<&'static str> {
+         t if t.starts_with("maps.") => "maps",
+         t if t.starts_with("tok.") => "tokens",
+         t if t.starts_with("dune.") => "dunes",
++        t if t.starts_with("addon.dmp.") => "dmp",
+         _ => return None,
+     })
+ }
+@@ -254,7 +255,7 @@ pub fn for_chain(node: &Node, key: &str) -> Value {
+     let frac = (crate::shares::copies() as f64 / sharing as f64).min(1.0);
+     let part = |b: u64, f: f64| (b as f64 * f) as u64;
+     let mut ix = Map::new();
+-    for name in ["addresses", "ledger", "profiles", "ord", "names", "maps", "tokens", "dunes"] {
++    for name in ["addresses", "ledger", "profiles", "ord", "names", "maps", "tokens", "dunes", "dmp"] {
+         if let Some(b) = g(name) {
+             // Ord keeps its whole location map (about 40% of it); token ticks split fully.
+             let shared = match name {
+diff --git a/docs/DMP.md b/docs/DMP.md
+new file mode 100644
+index 00000000..cf991f4d
+--- /dev/null
++++ b/docs/DMP.md
+@@ -0,0 +1,84 @@
++# ÐMP listings (Dogecoin)
++
++ÐMP is an open order book for doginals, kept on Dogecoin itself. It is by Jon Heaven and is CC0:
++https://github.com/jonheaven/dmp. A seller signs "this coin in, this much paid to me" and writes the signature on the
++chain in one 80-byte `OP_RETURN`. No marketplace holds the listing, so a listing made anywhere can be read anywhere.
++
++This arcade's **ÐMP listings** index (`dmp.v1`, `crates/arcade-ledger/src/dmp.rs`) reads those listings from the blocks it
++already keeps, from block 6,500,600, and checks every signature itself. No server outside the arcade is asked. Turn it on
++in Chains & Coins, or with `chains.index_add doge dmp`. It needs the ord index, which says what sits on a coin.
++
++It is **view only**: nothing here lists, buys, signs or builds a transaction.
++
++## What it reads
++
++The transaction's first `OP_RETURN` output, when its script is `6a 4c 50` and 80 bytes, starting `d2 11`:
++
++| Bytes | Field | Meaning |
++|---|---|---|
++| 1 | `d2` | ÐMP |
++| 1 | `11` | version 1, kind 1: a listing |
++| 6 | `ref6` | the first 6 bytes of the coin's txid, as the chain writes it |
++| 1 | `vout` | the coin's output number |
++| 1 | `slot` | 1 to 255: which input the coin is, and which output pays the seller |
++| 4 | `net` | what the seller is paid, in units of 0.001 DOGE, little-endian |
++| 2 | `lock` | 0, or the low 16 bits of the block it opens at, little-endian |
++| 64 | `sig` | the seller's signature, r then s |
++
++Rules (ÐMP `compact-orders.md` §6.1, §18, §20):
++
++- The signature is over a version 2 transaction with that one input and the output paying `net` back to the coin's own
++  script, `SIGHASH_SINGLE | ANYONECANPAY`. The key is recovered from the signature and has to be the coin's own key, so
++  only the holder can list. Only coins paid to a plain address (P2PKH) can be listed.
++- The coin must be in an earlier block than the listing, and carry an inscription.
++- A new listing replaces the one before it on the same coin, unless it asks more: the cheaper signature still works, so a
++  dearer one is refused. To ask more, the seller moves the coin first.
++- A listing ends when its coin is spent, by a sale or by the seller moving it.
++- The whole coin is sold. The listing names the inscription that sits lowest on it (the oldest, if several share the
++  place), and `also` names the others.
++- With `lock`, the listing opens at that block and shows from then on.
++
++## How it is kept
++
++One row a listing, written as the block is read. Whether a listing stands is worked out when it is asked for, from the
++arcade's own coins. So nothing is updated when a doginal is sold, and a reorg only takes rows back.
++
++It keeps no journals and no sealed segments, and touches no rule of the ARCADE chain. An arcade without the index is
++answered by one on the mesh that has it, as with the other indexes.
++
++## Reading it
++
++| | |
++|---|---|
++| `explorer.dmp {chain, offset, n}` | every standing listing, newest first |
++| `explorer.dmp {chain, seller}` | one seller's |
++| `explorer.dmp {chain, id}` | `listing`: the one an inscription (id or number) sells by, or null |
++| `explorer.dmp {chain, ids}` | `listings`: the same for up to 500 |
++| `GET /r/ords/dmp?chain=doge` | the book, for apps |
++| `GET /r/ords/piece/<id>?chain=doge` | `dmp`: the piece's listing, or null |
++| `GET /r/ords/collection/<id>?chain=doge` | `dmp` on every piece |
++
++A listing: `id`, `number`, `also`, `seller`, `price` (koinu), `coin`, `value` (what the coin holds), `slot`, `locktime`,
++`pubkey`, `sig`, `txid`, `height`, `time`, `spending` (a transaction moving the coin waits for a block).
++
++ÐMP listings are never mixed into the swap book's `asks`. Those are taken with `swap.take`, which can't fill a ÐMP listing.
++
++In the window: Explorer → Dogecoin → **For sale**, and a **For sale** line on an inscription's page.
++
++## Not read yet
++
++- **Bids and auctions** (kinds 2 and 3), and listings written as an **inscription** (JSON) instead of an `OP_RETURN`. A
++  coin can have both kinds of listing, so a cheaper inscribed one isn't seen here.
++- **Buying.** `slot`, `locktime`, `pubkey` and `sig` are all a wallet needs to finish the sale (ÐMP §8.2).
++
++## Tests
++
++`dmp.rs` runs ÐMP's own published cases for listings, notes and lock times (`tests/data/dmp_binary_vectors.json`), and
++reads a real listing from Dogecoin. `tests/dmp_chain.rs` lists, relists, sells and reorgs on a made-up chain.
++
++```
++cargo test -p arcade-ledger --lib dmp
++cargo test -p arcade-ledger --test dmp_chain
++cargo test -p arcaded a_queued_install_is_checked_before_it_waits
++cargo test -p arcaded every_index_read_names_its_index
++```
+-- 
+2.45.2.windows.1
+

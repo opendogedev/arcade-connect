@@ -12,6 +12,7 @@ It speaks ARCADE's own site-signing protocol (arcade-v1 `crates/arcaded/src/site
 | [`id_box.rs`](id_box.rs) | A relay: the two mailboxes (`box_put`, `box_take`) as a standalone axum module, same limits as an ARCADE node. |
 | [`DMP-IN-ARCADE.md`](DMP-IN-ARCADE.md) | How ARCADE can show (and buy) ÐMP listings for Dogecoin inscriptions. |
 | [`dns-sites/`](dns-sites/) | A patch so ARCADE opens sites saved in a name's own dns records, next to its deploys. |
+| [`dmp-listings/`](dmp-listings/) | A patch so ARCADE reads ÐMP listings from its own chain and shows them. Not compiled yet. |
 
 ## Get it
 
